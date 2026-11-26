@@ -1,0 +1,23 @@
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic
+pydantic-settings
+
+# PDF parsing (PyMuPDF is primary; pdfplumber/pypdf are fallbacks)
+pymupdf>=1.24
+pdfplumber
+pypdf
+
+# MongoDB persistence
+pymongo>=4.6
+
+# Azure OpenAI for AI field extraction against document master definitions
+openai>=1.40
+
+# Word documents
+python-docx
+
+# Optional: OCR for scanned PDFs (also requires poppler + tesseract system binaries)
+# pytesseract
+# pdf2image
