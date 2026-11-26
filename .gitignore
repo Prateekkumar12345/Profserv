@@ -1,0 +1,5 @@
+# Document binaries — keep local copies, but never commit them to the repo
+*.pdf
+*.PDF
+*.docx
+*.DOCX
