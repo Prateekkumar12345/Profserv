@@ -124,22 +124,17 @@ export default function RecordReview({ recordId, onRecordIdChange, loadSignal, o
               )}
             </div>
 
-            {data.aiFieldExtraction && (
+            {fields.length > 0 && (
               <div className="ai-summary">
                 <span className="ai-summary__icon">✦</span>
                 <div className="ai-summary__copy">
                   <strong>AI extracted fields</strong>
                   <span>
-                    {data.aiFieldExtraction.extractedFieldCount ?? 0} values
-                    {data.aiFieldExtraction.truncated ? ' · text truncated' : ''}
+                    {fields.length} values
+                    {fields.some((field) => field.referenceRange)
+                      ? ` · ${fields.filter((field) => field.referenceRange).length} reference ranges`
+                      : ''}
                   </span>
-                  {data.aiFieldExtraction.warnings?.length > 0 && (
-                    <ul>
-                      {data.aiFieldExtraction.warnings.map((warning, index) => (
-                        <li key={index}>{warning}</li>
-                      ))}
-                    </ul>
-                  )}
                 </div>
               </div>
             )}
@@ -208,6 +203,11 @@ export default function RecordReview({ recordId, onRecordIdChange, loadSignal, o
                               >
                                 {label}
                               </span>
+                              {sourceInfo.pageNumber != null && (
+                                <span className="source-chip source-chip--page" title="Page number">
+                                  p.{sourceInfo.pageNumber}
+                                </span>
+                              )}
                               {field.confidenceScore != null &&
                                 ` ${Math.round(field.confidenceScore * 100)}%`}
                             </div>

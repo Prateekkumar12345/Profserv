@@ -7,7 +7,7 @@ import {
   rejectDocument,
   revalidateField,
 } from '../../api/documentManagement'
-import { copyText, downloadFile } from '../../utils/format'
+import { copyText, downloadFile, formatReferenceRange } from '../../utils/format'
 import Spinner from '../Spinner'
 import ReviewMetrics from '../ReviewMetrics'
 
@@ -139,7 +139,11 @@ export default function RecordDetail({ recordId, onBack }) {
   const rawText = record?.rawText || ''
   const sourceName = record?.documentFile?.fileName || ''
   const fields = record?.extractedFields || []
-  const ai = record?.aiFieldExtraction
+  const aiFieldCount = fields.filter(
+    (field) => field.extractionSource?.provider === 'AZURE_OPENAI',
+  ).length
+  const referenceRangeCount = fields.filter((field) => field.referenceRange).length
+  const ai = fields.length ? { extractedFieldCount: aiFieldCount || fields.length, referenceRangeCount } : null
 
   const handleCopy = async () => {
     setCopied(await copyText(rawText))
@@ -345,7 +349,10 @@ export default function RecordDetail({ recordId, onBack }) {
                     <div className="ai-summary__copy">
                       <strong>AI extracted fields</strong>
                       <span>
-                        {ai.extractedFieldCount ?? fields.length} values
+                        {ai.extractedFieldCount} values
+                        {ai.referenceRangeCount > 0
+                          ? ` · ${ai.referenceRangeCount} reference ranges`
+                          : ''}
                         {markedFields > 0
                           ? ` · ${markedFields} circled in PDF${
                               annotationMarks > markedFields
@@ -353,15 +360,7 @@ export default function RecordDetail({ recordId, onBack }) {
                                 : ''
                             }`
                           : ''}
-                        {ai.truncated ? ' · text truncated' : ''}
                       </span>
-                      {ai.warnings?.length > 0 && (
-                        <ul>
-                          {ai.warnings.map((warning, index) => (
-                            <li key={index}>{warning}</li>
-                          ))}
-                        </ul>
-                      )}
                     </div>
                   </div>
                 )}
@@ -400,6 +399,11 @@ export default function RecordDetail({ recordId, onBack }) {
                                   {sourceLabel}
                                 </span>
                               )}
+                              {sourceInfo.pageNumber != null && (
+                                <span className="source-chip source-chip--page" title="Page number">
+                                  p.{sourceInfo.pageNumber}
+                                </span>
+                              )}
                               {confidence != null && (
                                 <span className="confidence" title="AI confidence">
                                   <span>{confidence}%</span>
@@ -415,6 +419,18 @@ export default function RecordDetail({ recordId, onBack }) {
                             <span className="micro-label">Extracted value</span>
                             <div className="field-card__value">{stringify(effective) || '—'}</div>
                           </div>
+
+                          {field.referenceRange && (
+                            <div
+                              className="field-card__reference"
+                              title={field.referenceRange.displayText || ''}
+                            >
+                              <span className="micro-label">Normal reference range</span>
+                              <span className="field-card__reference-value">
+                                {formatReferenceRange(field.referenceRange)}
+                              </span>
+                            </div>
+                          )}
 
                           {sourceText && (
                             <div className="field-card__evidence">

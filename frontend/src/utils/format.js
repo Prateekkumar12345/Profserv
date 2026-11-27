@@ -11,6 +11,19 @@ export function formatNumber(value) {
   return typeof value === 'number' ? value.toLocaleString() : String(value)
 }
 
+export function formatReferenceRange(range) {
+  if (!range) return ''
+  const min = range.min
+  const max = range.max
+  const unit = range.unit ? ` ${range.unit}` : ''
+  if (min !== null && min !== undefined && max !== null && max !== undefined) {
+    return `${min} – ${max}${unit}`
+  }
+  if (min !== null && min !== undefined) return `≥ ${min}${unit}`
+  if (max !== null && max !== undefined) return `≤ ${max}${unit}`
+  return range.displayText || '—'
+}
+
 export function downloadFile(filename, content, type = 'application/json') {
   const blob = new Blob([content], { type })
   const url = URL.createObjectURL(blob)

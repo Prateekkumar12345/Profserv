@@ -36,7 +36,7 @@ frontend/
 │   │   └── useAsync.js            # generic request/loading/error state
 │   ├── utils/format.js            # bytes, numbers, copy, download helpers
 │   ├── styles/index.css
-│   ├── App.jsx                    # section navigation + health badge
+│   ├── App.jsx                    # left sidebar navigation + content topbar
 │   └── main.jsx
 ├── index.html
 ├── vite.config.js
@@ -74,8 +74,9 @@ backend runs elsewhere. CORS is already configured on the backend for port 5173.
      `GET /api/document-records/{id}/annotated-pdf`), or for DOCX and non-PDF files
      the stored raw text with **Copy text**, **Download .txt** and a character count.
    - **Right:** every AI-extracted field with its source (`LLM`), confidence,
-     supporting text, datatype validation status (`VALID`/`INVALID`), correction
-     input and review actions.
+     supporting text, the report's **Normal Reference Range** (`min`/`max`),
+     datatype validation status (`VALID`/`INVALID`), correction input and review
+     actions.
 4. **Reprocess with AI** reruns the AI pass on the stored text and returns to the
    same split view; **Upload another** resets the flow.
 
@@ -85,7 +86,7 @@ linked raw extraction for this panel.
 
 ## Document workspace
 
-Switch to **Document workspace** in the header to use the `/api` endpoints.
+Switch to **Document workspace** in the left sidebar to use the `/api` endpoints.
 Requests use the backend's default organization/user unless overridden by
 `X-Organization-Id` / `X-User-Id` headers from an API client.
 
@@ -109,11 +110,12 @@ A **Back to entities** button returns to the documents list. Correction inputs a
 JSON for arrays/objects; `correctedValue` is sent as-is and converted by the
 backend according to the master field's data type.
 
-Records created by upload/reprocess include an **AI extraction** callout with the
-method (`LLM`), model, merged-field count and any warnings. Each extracted field
-shows its source method and confidence; hover the source chip to see the supporting
-text snippet. Failed AI runs surface `AI_EXTRACTION_FAILED` with the real backend
-error instead of deterministic fields.
+Records created by upload/reprocess include a compact **AI extracted fields**
+summary with the merged-value count, reference-range count, circled-PDF count and
+any warnings. Each extracted field shows its source method, confidence, supporting
+text and the report's own Normal Reference Range (`min`/`max`). Failed AI runs
+surface `AI_EXTRACTION_FAILED` with the real backend error instead of deterministic
+fields.
 
 The backend must be running with MongoDB available for these endpoints — unlike the
 v1 extraction endpoints, they persist raw extractions and document records.

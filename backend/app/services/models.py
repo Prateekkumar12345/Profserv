@@ -37,6 +37,9 @@ class LlmFieldValue:
     unit: str | None = None
     sourceText: str | None = None
     confidence: float | None = None
+    # The report's own normal reference range for this investigation, never used
+    # to judge the reported value.
+    referenceRange: dict[str, Any] | None = None
 
 
 @dataclass
@@ -143,7 +146,7 @@ def _range_from_text(text: str) -> dict | None:
             "label": None,
         }
 
-    between = re.search(rf"({num})\s*-\s*({num})", t)
+    between = re.search(rf"({num})\s*(?:-|–|—|µ|to)\s*({num})", t, re.IGNORECASE)
     if between:
         return {
             "min": float(between.group(1)),
@@ -167,6 +170,8 @@ KNOWN_UNITS = [
     "x10¹²/L",
     "10¹²/L",
     "mIU/L",
+    "µIU/mL",
+    "uIU/mL",
     "mmol/L",
     "umol/L",
     "µmol/L",

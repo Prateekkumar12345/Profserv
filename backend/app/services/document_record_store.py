@@ -11,6 +11,10 @@ from app.db.mongo import get_document_records_collection
 from app.schemas.extraction import ExtractionResult
 from app.services.document_master_store import get_active_master, get_master
 from app.services.models import LlmExtractionResult
+from app.services.reference_range import (
+    from_biological_reference_interval,
+    parse_reference_range,
+)
 from app.utils.serialization import to_jsonable
 
 
@@ -99,6 +103,36 @@ def validate_value(field: dict[str, Any], value: Any) -> str:
     return "VALID" if _matches_declared_type(field.get("dataType"), value) else "INVALID"
 
 
+def _fragment(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _page_number_from_pages(pages: list[Any] | None, *fragments: Any) -> int:
+    """Find the 1-based page containing the AI's evidence snippet.
+
+    Extraction results keep each page's verbatim text, so the page can be
+    derived locally without asking the model for it. Falls back to page 1 when
+    the snippet cannot be located (e.g. normalized punctuation differs).
+    """
+    needles = [_fragment(item) for item in fragments]
+    needles = [needle for needle in needles if needle]
+    for page in pages or []:
+        page_number = getattr(page, "page", None)
+        text = getattr(page, "text", None)
+        if isinstance(page, dict):
+            page_number = page.get("page", page_number)
+            text = page.get("text", text)
+        page_text = _fragment(text)
+        if not page_text:
+            continue
+        if any(needle in page_text for needle in needles):
+            try:
+                return max(1, int(page_number or 1))
+            except (TypeError, ValueError):
+                return 1
+    return 1
+
+
 def create_from_result(
     *,
     organization_id: str | ObjectId,
@@ -118,7 +152,12 @@ def create_from_result(
     replaces the deterministic match for that code. When ``ai_only`` is true,
     deterministic matching is skipped entirely so the record contains only
     values explicitly proposed by the AI pass. ``aiValidationResult`` reflects
-    datatype matching only, never clinical or configured ranges.
+    datatype matching only, never clinical or configured ranges. When the report
+    prints a Normal Reference Range for an investigation, its numeric ``min``
+    and ``max`` are stored on that field as ``referenceRange``. Every field's
+    ``extractionSource`` carries the 1-based ``pageNumber`` located from the
+    extracted page text; AI provenance lives only there, with no separate
+    ``aiFieldExtraction`` summary block.
     """
     master = get_active_master(document_master_id)
     if master is None:
@@ -141,12 +180,16 @@ def create_from_result(
                 continue
 
             converted = _convert_value(definition, proposed.value)
+            page_number = _page_number_from_pages(
+                result.pages, proposed.sourceText, proposed.value, converted
+            )
             # The collection validator restricts method to OCR_AI/TEXT_AI/MANUAL/API.
             # "API" plus provider/model identifies an Azure OpenAI sourced value.
             source: dict[str, Any] = {
                 "method": "API",
                 "provider": "AZURE_OPENAI",
                 "model": llm_result.model,
+                "pageNumber": page_number,
             }
             if proposed.sourceText:
                 source["sourceText"] = proposed.sourceText
@@ -177,6 +220,9 @@ def create_from_result(
                 )
             if unit:
                 field["unit"] = str(unit)
+            reference_range = parse_reference_range(proposed.referenceRange)
+            if reference_range:
+                field["referenceRange"] = reference_range
             llm_fields.append(field)
             llm_codes.add(proposed.fieldCode)
 
@@ -194,6 +240,12 @@ def create_from_result(
                 raw_value = investigation.result.value if investigation.result else None
                 converted = _convert_value(field_def, raw_value)
                 unit = investigation.result.unit if investigation.result else None
+                page_number = _page_number_from_pages(
+                    result.pages,
+                    investigation.rawLine,
+                    investigation.investigationName,
+                    raw_value,
+                )
                 matched: dict[str, Any] = {
                     "fieldCode": code,
                     "fieldName": field_def.get("fieldName") or code,
@@ -203,7 +255,7 @@ def create_from_result(
                     "extractionSource": {
                         "method": "TEXT_AI",
                         "sourceText": investigation.rawLine or investigation.investigationName,
-                        "pageNumber": 1,
+                        "pageNumber": page_number,
                     },
                     "confidenceScore": 0.9,
                     "aiValidationResult": {
@@ -214,6 +266,11 @@ def create_from_result(
                 # The schema only permits a string unit; omit it when absent.
                 if unit:
                     matched["unit"] = unit
+                reference_range = from_biological_reference_interval(
+                    getattr(investigation, "biologicalReferenceInterval", None)
+                )
+                if reference_range:
+                    matched["referenceRange"] = reference_range
                 heuristic_fields.append(matched)
 
     extracted_fields = llm_fields + heuristic_fields
@@ -242,20 +299,6 @@ def create_from_result(
         "updatedBy": _oid(created_by) if created_by else _oid(settings.DEFAULT_USER_ID),
         "updatedAt": now,
     }
-    if llm_result is not None:
-        document["aiFieldExtraction"] = {
-            "method": (
-                "LLM"
-                if llm_fields
-                else ("NO_AI_FIELDS" if ai_only else "DETERMINISTIC_FALLBACK")
-            ),
-            "required": ai_only,
-            "succeeded": llm_result.succeeded,
-            "model": llm_result.model,
-            "extractedFieldCount": len(llm_fields),
-            "warnings": list(llm_result.warnings),
-            "truncated": llm_result.truncated,
-        }
     if entity_type and entity_id:
         document["entityType"] = entity_type
         document["entityId"] = _oid(entity_id)
@@ -289,7 +332,6 @@ def serialize_record(record: dict[str, Any]) -> dict[str, Any]:
         "extractedFields": to_jsonable(record.get("extractedFields", [])),
         "review": to_jsonable(review),
         "rawExtractionId": str(record.get("rawExtractionId")) if record.get("rawExtractionId") else None,
-        "aiFieldExtraction": to_jsonable(record.get("aiFieldExtraction")),
     }
 
 

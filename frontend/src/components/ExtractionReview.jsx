@@ -15,7 +15,7 @@ import {
 } from '../api/documentManagement'
 import Spinner from './Spinner'
 import ReviewMetrics from './ReviewMetrics'
-import { copyText, downloadFile } from '../utils/format'
+import { copyText, downloadFile, formatReferenceRange } from '../utils/format'
 
 const TERMINAL = new Set(['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED'])
 const ENTITY_GROUPS = [
@@ -286,7 +286,11 @@ export default function ExtractionReview({ context }) {
   const sourceName = file?.name || record?.documentFile?.fileName || ''
   const isPdf = file?.type === 'application/pdf' || /\.pdf$/i.test(sourceName)
   const fields = record?.extractedFields || []
-  const ai = record?.aiFieldExtraction
+  const aiFieldCount = fields.filter(
+    (field) => field.extractionSource?.provider === 'AZURE_OPENAI',
+  ).length
+  const referenceRangeCount = fields.filter((field) => field.referenceRange).length
+  const ai = fields.length ? { extractedFieldCount: aiFieldCount || fields.length, referenceRangeCount } : null
 
   return (
     <div className="review-flow">
@@ -648,7 +652,10 @@ export default function ExtractionReview({ context }) {
                     <div className="ai-summary__copy">
                       <strong>AI extracted fields</strong>
                       <span>
-                        {ai.extractedFieldCount ?? fields.length} values
+                        {ai.extractedFieldCount} values
+                        {ai.referenceRangeCount > 0
+                          ? ` · ${ai.referenceRangeCount} reference ranges`
+                          : ''}
                         {markedFields > 0
                           ? ` · ${markedFields} circled in PDF${
                               annotationMarks > markedFields
@@ -656,15 +663,7 @@ export default function ExtractionReview({ context }) {
                                 : ''
                             }`
                           : ''}
-                        {ai.truncated ? ' · text truncated' : ''}
                       </span>
-                      {ai.warnings?.length > 0 && (
-                        <ul>
-                          {ai.warnings.map((warning, index) => (
-                            <li key={index}>{warning}</li>
-                          ))}
-                        </ul>
-                      )}
                     </div>
                   </div>
                 )}
@@ -703,6 +702,11 @@ export default function ExtractionReview({ context }) {
                                   {sourceLabel}
                                 </span>
                               )}
+                              {sourceInfo.pageNumber != null && (
+                                <span className="source-chip source-chip--page" title="Page number">
+                                  p.{sourceInfo.pageNumber}
+                                </span>
+                              )}
                               {confidence != null && (
                                 <span className="confidence" title="AI confidence">
                                   <span>{confidence}%</span>
@@ -718,6 +722,18 @@ export default function ExtractionReview({ context }) {
                             <span className="micro-label">Extracted value</span>
                             <div className="field-card__value">{stringify(effective) || '—'}</div>
                           </div>
+
+                          {field.referenceRange && (
+                            <div
+                              className="field-card__reference"
+                              title={field.referenceRange.displayText || ''}
+                            >
+                              <span className="micro-label">Normal reference range</span>
+                              <span className="field-card__reference-value">
+                                {formatReferenceRange(field.referenceRange)}
+                              </span>
+                            </div>
+                          )}
 
                           {sourceText && (
                             <div className="field-card__evidence">

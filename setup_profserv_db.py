@@ -85,6 +85,7 @@ MIXED = ["string", "number", "bool", "date", "array", "object", "null"]
 NULLABLE_NUMBER = ["number", "null"]
 NULLABLE_DATE = ["date", "null"]
 NULLABLE_OBJECT_ID = ["objectId", "null"]
+NULLABLE_BOOL = ["bool", "null"]
 
 VALIDATION_OBJECT: dict[str, Any] = {
     "bsonType": "object",
@@ -92,6 +93,35 @@ VALIDATION_OBJECT: dict[str, Any] = {
     "properties": {
         "status": {"enum": VALIDATION_STATUSES},
         "validatedAt": {"bsonType": NULLABLE_DATE},
+    },
+}
+
+# The report's own normal reference range, stored on each extracted field.
+# It is reference-only and is never applied to aiValidationResult.
+REFERENCE_RANGE_ITEM: dict[str, Any] = {
+    "bsonType": "object",
+    "properties": {
+        "min": {"bsonType": NULLABLE_NUMBER},
+        "max": {"bsonType": NULLABLE_NUMBER},
+        "minInclusive": {"bsonType": NULLABLE_BOOL},
+        "maxInclusive": {"bsonType": NULLABLE_BOOL},
+        "label": {"bsonType": "string"},
+        "unit": {"bsonType": "string"},
+        "displayText": {"bsonType": "string"},
+    },
+}
+
+REFERENCE_RANGE_OBJECT: dict[str, Any] = {
+    "bsonType": "object",
+    "properties": {
+        "min": {"bsonType": NULLABLE_NUMBER},
+        "max": {"bsonType": NULLABLE_NUMBER},
+        "unit": {"bsonType": "string"},
+        "displayText": {"bsonType": "string"},
+        "ranges": {
+            "bsonType": "array",
+            "items": REFERENCE_RANGE_ITEM,
+        },
     },
 }
 
@@ -236,9 +266,10 @@ RECORD_VALIDATOR: dict[str, Any] = {
                         "extractedValue": {"bsonType": MIXED},
                         "convertedValue": {"bsonType": MIXED},
                         "unit": {"bsonType": "string"},
+                        "referenceRange": REFERENCE_RANGE_OBJECT,
                         "extractionSource": {
                             "bsonType": "object",
-                            "required": ["method"],
+                            "required": ["method", "pageNumber"],
                             "properties": {
                                 "method": {"enum": EXTRACTION_SOURCE_METHODS},
                                 "sourceText": {"bsonType": "string"},
@@ -475,6 +506,44 @@ def remove_processing_stage(db: Database) -> None:
         {"failureDetails.stage": {"$exists": True}},
         {"$unset": {"failureDetails.stage": ""}},
     )
+
+
+def normalize_extraction_sources(db: Database) -> None:
+    """Give every extracted field a pageNumber and drop the redundant AI summary.
+
+    ``extractedFields[].extractionSource`` is now the single place that records
+    where (and from whom) a value came from, including its 1-based page number.
+    Older documents are normalized in place so the stricter validator can be
+    applied without rejecting them.
+    """
+    records = db["document_records"]
+    records.update_many(
+        {"aiFieldExtraction": {"$exists": True}},
+        {"$unset": {"aiFieldExtraction": ""}},
+    )
+
+    query = {"extractedFields": {"$exists": True}}
+    for document in list(records.find(query, {"extractedFields": 1})):
+        fields = document.get("extractedFields") or []
+        changed = False
+        for field in fields:
+            source = field.get("extractionSource")
+            if not isinstance(source, dict):
+                field["extractionSource"] = {
+                    "method": "MANUAL",
+                    "sourceText": str(source or ""),
+                    "pageNumber": 1,
+                }
+                changed = True
+                continue
+            if source.get("pageNumber") is None:
+                source["pageNumber"] = 1
+                changed = True
+        if changed:
+            records.update_one(
+                {"_id": document["_id"]},
+                {"$set": {"extractedFields": fields}},
+            )
 
 
 def normalize_validation_statuses(db: Database) -> None:
@@ -750,8 +819,9 @@ def main() -> None:
             })
         migrate_legacy_jobs(db)
 
-    # Do this before collMod applies the stricter VALID/INVALID-only validator.
+    # Normalize before collMod applies stricter validators.
     normalize_validation_statuses(db)
+    normalize_extraction_sources(db)
 
     ensure_collection(db, "document_master_data", MASTER_VALIDATOR, [
         IndexModel([("documentType", ASCENDING)], unique=True),

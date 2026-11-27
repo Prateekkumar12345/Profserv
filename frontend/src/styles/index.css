@@ -405,6 +405,7 @@ code {
 .source-chip--llm { background: #ede9fe; color: #5b21b6; }
 .source-chip--text_ai { background: #e0f2fe; color: #075985; }
 .source-chip--api { background: #e0f2fe; color: #075985; }
+.source-chip--page { background: #f1f5f9; color: #475569; }
 .confidence { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .confidence__track { display: block; width: 42px; height: 4px; border-radius: 999px; background: #e7edf4; overflow: hidden; }
 .confidence__track span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--primary), var(--accent)); }
@@ -476,6 +477,9 @@ code {
 .field-card__value-block { padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: #f8fafc; }
 .field-card__value { font-size: 17px; font-weight: 800; color: var(--ink); overflow-wrap: anywhere; letter-spacing: -0.02em; }
 .field-card__value small { font-size: 11px; font-weight: 600; color: var(--muted); }
+.field-card__reference { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 1px dashed #cfe4d8; border-radius: 9px; background: #f4fbf7; }
+.field-card__reference .micro-label { margin-bottom: 0; color: var(--accent-dark); }
+.field-card__reference-value { color: #1f6b52; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .field-card__evidence { padding: 10px 12px; border-left: 3px solid var(--primary); border-radius: 0 8px 8px 0; background: #f5f8ff; }
 .field-card__evidence q { display: block; color: var(--text); font-size: 11px; font-style: italic; line-height: 1.5; }
 .field-card__status { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

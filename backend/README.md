@@ -44,6 +44,7 @@ backend/
 │   │   ├── text_analyzer.py     # numbers, key-values, lab-row detection
 │   │   ├── lab_report_mapper.py # text -> LAB_REPORT structure
 │   │   ├── llm_field_extractor.py # Azure OpenAI master-aligned field extraction
+│   │   ├── reference_range.py     # AI range -> {min, max, unit, displayText}
 │   │   ├── raw_extraction_store.py # document_raw_extractions lifecycle persistence
 │   │   └── models.py            # internal dataclasses + reference interval parser
 │   └── utils/
@@ -137,17 +138,24 @@ constrained to the field codes of the active document master:
 2. LLM values replace deterministic matches with the same `fieldCode`. By
    default (`AI_FIELD_EXTRACTION_REQUIRED=true`) deterministic matching is
    skipped entirely, so a record only contains values the AI actually stated.
-3. Each stored field carries `extractionSource`, a datatype-only `aiValidationResult`
-   (`VALID` or `INVALID`) and (when available) `confidenceScore`/`sourceText`.
+3. Each stored field carries `extractionSource` with `method`, `sourceText` and
+   the 1-based `pageNumber` located from the extracted page text, plus a
+   datatype-only `aiValidationResult` (`VALID` or `INVALID`) and, when available,
+   `confidenceScore`. There is no separate `aiFieldExtraction` summary block;
+   provenance lives only on each field.
    To stay compatible with the
    collection validator — which only allows `OCR_AI`, `TEXT_AI`, `MANUAL` and
    `API` for `extractionSource.method` — LLM-sourced fields use `method: "API"`
    plus `provider: "AZURE_OPENAI"` and `model`; the UI displays these as `LLM`.
    Heuristic fields keep `method: "TEXT_AI"`.
-4. The record's `aiFieldExtraction` block records `method`, `required`,
-   `succeeded`, `model`, `extractedFieldCount`, `warnings` and `truncated`, and
-   is returned by `GET /api/document-records/{id}` alongside `rawText` from the
-   linked raw extraction (used by the frontend's side-by-side review panel).
+4. For every investigation the AI also reads the report's own **Normal Reference
+   Range** / Biological Reference Interval and returns it with the field. The
+   backend stores it on `document_records.extractedFields[].referenceRange` as
+   `{min, max, unit, displayText, ranges?}` (for `<10` / `>10`, the open side is
+   `null`). This is reference-only metadata and is never applied to the value or
+   to `aiValidationResult`.
+5. `GET /api/document-records/{id}` also returns `rawText` from the linked raw
+   extraction, used by the frontend's side-by-side review panel.
 
 Configure it in `.env` (never in `.env.example`):
 
@@ -235,7 +243,10 @@ curl -X POST "http://localhost:8000/api/v1/extract" `
 - Reference intervals support `RANGE` (`13-17`), `THRESHOLDS` (`Deficient: <10; ...`) and
   `MULTIPLE` (`2.0-7.5 X 10³/uL (40-80%)`) exactly as described in the data model.
   They are descriptive only: `aiValidationResult` checks datatype matching and
-  never marks an out-of-range RBC/WBC result as `INVALID`.
+  never marks an out-of-range RBC/WBC result as `INVALID`. Transactional records
+  additionally carry the per-investigation range extracted by the AI at
+  `document_records.extractedFields[].referenceRange` (`min`/`max`), which the
+  review UI displays next to each value.
 - Scanned PDFs have no text layer. Install Poppler + Tesseract, uncomment the optional requirements,
   and set `OCR_ENABLED=true` (and optionally `TESSERACT_CMD`) in `.env`.
 - Old `.doc` files are not supported; save them as `.docx` first.
