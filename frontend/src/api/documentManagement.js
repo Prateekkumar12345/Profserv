@@ -28,10 +28,6 @@ const PROCESSING_PATH = '/api/document-processing'
 const RECORD_PATH = '/api/document-records'
 
 // --- Entity-based document management -------------------------------------
-export function getEntitySummary() {
-  return request({ method: 'get', url: `${ENTITY_PATH}/entity-summary` })
-}
-
 export function listAllEntities() {
   return request({ method: 'get', url: `${ENTITY_PATH}/entities` })
 }

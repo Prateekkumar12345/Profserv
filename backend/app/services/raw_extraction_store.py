@@ -55,6 +55,7 @@ class RawExtractionStore:
         extraction_method: str | None = None,
         extraction_id: ObjectId | None = None,
         previous_document_record_id: str | ObjectId | None = None,
+        gridfs_id: ObjectId | str | None = None,
     ) -> ObjectId:
         """Create the record in UPLOADED state before processing starts."""
         now = _now()
@@ -69,16 +70,23 @@ class RawExtractionStore:
                 "fileSize": int(file_size),
                 "uploadedAt": uploaded_at or now,
             },
-            "processingStatus": "UPLOADED",
-            "rawExtractedContent": "",
-            "failureDetails": None,
-            "warnings": [],
-            "isDeleted": False,
-            "createdBy": _oid(created_by or settings.DEFAULT_USER_ID),
-            "createdAt": now,
-            "updatedBy": _oid(created_by or settings.DEFAULT_USER_ID),
-            "updatedAt": now,
         }
+        if gridfs_id is not None:
+            document["documentFile"]["gridfsId"] = _oid(gridfs_id)
+
+        document.update(
+            {
+                "processingStatus": "UPLOADED",
+                "rawExtractedContent": "",
+                "failureDetails": None,
+                "warnings": [],
+                "isDeleted": False,
+                "createdBy": _oid(created_by or settings.DEFAULT_USER_ID),
+                "createdAt": now,
+                "updatedBy": _oid(created_by or settings.DEFAULT_USER_ID),
+                "updatedAt": now,
+            }
+        )
         if entity_type and entity_id:
             document["entityType"] = entity_type
             document["entityId"] = _oid(entity_id)

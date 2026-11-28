@@ -16,6 +16,7 @@ Usage:
     python setup_profserv_db.py
 """
 
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -69,7 +70,7 @@ REPORT_RAW_TEXT = "\n".join(
 
 DATA_TYPES = ["STRING", "NUMBER", "BOOLEAN", "DATE", "DATETIME", "ARRAY", "OBJECT"]
 ENTITY_TYPES = ["PATIENT", "USER", "EMPLOYEE", "STUDENT", "CLIENT", "ORGANIZATION"]
-VALIDATION_STATUSES = ["VALID", "INVALID"]
+VALIDATION_STATUSES = ["VALID", "INVALID", "NOT_VALIDATED", "NOT_APPLICABLE"]
 REVIEW_STATUSES = ["NOT_REQUIRED", "PENDING", "IN_REVIEW", "APPROVED", "REJECTED"]
 EXTRACTION_SOURCE_METHODS = ["OCR_AI", "TEXT_AI", "MANUAL", "API"]
 PROCESSING_STATUSES = [
@@ -82,10 +83,8 @@ PROCESSING_STATUSES = [
 RAW_EXTRACTION_METHODS = ["PYMUPDF", "PYTHON_DOCX", "PDFPLUMBER", "PYPDF"]
 RAW_EXTRACTION_STATUSES = ["PENDING", "COMPLETED", "PARTIALLY_COMPLETED", "FAILED"]
 MIXED = ["string", "number", "bool", "date", "array", "object", "null"]
-NULLABLE_NUMBER = ["number", "null"]
 NULLABLE_DATE = ["date", "null"]
 NULLABLE_OBJECT_ID = ["objectId", "null"]
-NULLABLE_BOOL = ["bool", "null"]
 
 VALIDATION_OBJECT: dict[str, Any] = {
     "bsonType": "object",
@@ -96,34 +95,10 @@ VALIDATION_OBJECT: dict[str, Any] = {
     },
 }
 
-# The report's own normal reference range, stored on each extracted field.
-# It is reference-only and is never applied to aiValidationResult.
-REFERENCE_RANGE_ITEM: dict[str, Any] = {
-    "bsonType": "object",
-    "properties": {
-        "min": {"bsonType": NULLABLE_NUMBER},
-        "max": {"bsonType": NULLABLE_NUMBER},
-        "minInclusive": {"bsonType": NULLABLE_BOOL},
-        "maxInclusive": {"bsonType": NULLABLE_BOOL},
-        "label": {"bsonType": "string"},
-        "unit": {"bsonType": "string"},
-        "displayText": {"bsonType": "string"},
-    },
-}
-
-REFERENCE_RANGE_OBJECT: dict[str, Any] = {
-    "bsonType": "object",
-    "properties": {
-        "min": {"bsonType": NULLABLE_NUMBER},
-        "max": {"bsonType": NULLABLE_NUMBER},
-        "unit": {"bsonType": "string"},
-        "displayText": {"bsonType": "string"},
-        "ranges": {
-            "bsonType": "array",
-            "items": REFERENCE_RANGE_ITEM,
-        },
-    },
-}
+# The report's own normal reference interval is stored verbatim as one string on
+# each extracted field (labels, operators, values and units included). It is
+# reference-only and is never applied to aiValidationResult.
+REFERENCE_INTERVAL_STRING: dict[str, Any] = {"bsonType": "string"}
 
 DOCUMENT_FILE_OBJECT: dict[str, Any] = {
     "bsonType": "object",
@@ -159,6 +134,7 @@ MASTER_VALIDATOR: dict[str, Any] = {
         "bsonType": "object",
         "required": [
             "documentType",
+            "documentTypeCategory",
             "documentName",
             "fields",
             "isActive",
@@ -178,7 +154,7 @@ MASTER_VALIDATOR: dict[str, Any] = {
                 "minItems": 1,
                 "items": {
                     "bsonType": "object",
-                    "required": ["fieldCode", "fieldName", "dataType", "validation"],
+                    "required": ["fieldCode", "fieldName", "dataType"],
                     "properties": {
                         "fieldCode": {"bsonType": "string", "pattern": "^[A-Z0-9]+(_[A-Z0-9]+)*$"},
                         "fieldName": {"bsonType": "string"},
@@ -192,24 +168,6 @@ MASTER_VALIDATOR: dict[str, Any] = {
                             "properties": {
                                 "standardUnit": {"bsonType": "string"},
                                 "acceptedUnits": {
-                                    "bsonType": "array",
-                                    "items": {"bsonType": "string"},
-                                },
-                            },
-                        },
-                        "validation": {
-                            "bsonType": "object",
-                            "required": ["isRequired"],
-                            "properties": {
-                                "isRequired": {"bsonType": "bool"},
-                                "min": {"bsonType": NULLABLE_NUMBER},
-                                "max": {"bsonType": NULLABLE_NUMBER},
-                                "minLength": {"bsonType": NULLABLE_NUMBER},
-                                "maxLength": {"bsonType": NULLABLE_NUMBER},
-                                "decimalPlaces": {"bsonType": NULLABLE_NUMBER},
-                                "allowNegative": {"bsonType": "bool"},
-                                "allowZero": {"bsonType": "bool"},
-                                "allowedValues": {
                                     "bsonType": "array",
                                     "items": {"bsonType": "string"},
                                 },
@@ -263,10 +221,10 @@ RECORD_VALIDATOR: dict[str, Any] = {
                         "fieldCode": {"bsonType": "string"},
                         "fieldName": {"bsonType": "string"},
                         "dataType": {"enum": DATA_TYPES},
-                        "extractedValue": {"bsonType": MIXED},
+                        "extractedValue": {"bsonType": "string"},
                         "convertedValue": {"bsonType": MIXED},
                         "unit": {"bsonType": "string"},
-                        "referenceRange": REFERENCE_RANGE_OBJECT,
+                        "referenceInterval": REFERENCE_INTERVAL_STRING,
                         "extractionSource": {
                             "bsonType": "object",
                             "required": ["method", "pageNumber"],
@@ -281,7 +239,7 @@ RECORD_VALIDATOR: dict[str, Any] = {
                         # Alias used once in the PDF's complete example.
                         "validationResult": VALIDATION_OBJECT,
                         "correction": {
-                            "bsonType": "object",
+                            "bsonType": ["object", "null"],
                             "required": ["correctedValue"],
                             "properties": {
                                 "correctedValue": {"bsonType": MIXED},
@@ -546,11 +504,110 @@ def normalize_extraction_sources(db: Database) -> None:
             )
 
 
-def normalize_validation_statuses(db: Database) -> None:
-    """Map legacy validation statuses to INVALID before the validator is tightened.
+def normalize_extracted_values(db: Database) -> None:
+    """Store ``extractedFields[].extractedValue`` as a string on old records."""
+    records = db["document_records"]
+    for document in list(
+        records.find({"extractedFields.extractedValue": {"$exists": True}}, {"extractedFields": 1})
+    ):
+        fields = document.get("extractedFields") or []
+        changed = False
+        for field in fields:
+            value = field.get("extractedValue")
+            if value is not None and not isinstance(value, str):
+                field["extractedValue"] = str(value)
+                changed = True
+        if changed:
+            records.update_one(
+                {"_id": document["_id"]},
+                {"$set": {"extractedFields": fields}},
+            )
 
-    Validation now answers only "does this value match the master datatype?", so
-    statuses such as NOT_VALIDATED / NOT_APPLICABLE are no longer part of the model.
+
+def normalize_reference_intervals(db: Database) -> None:
+    """Convert legacy reference range shapes to one verbatim string.
+
+    Transactional fields now store ``referenceInterval`` as a single string.
+    Existing records are upgraded in place so the collection validator can drop
+    the old numeric/array shapes without losing descriptive interval text.
+    """
+    import sys
+    from pathlib import Path
+
+    backend_root = Path(__file__).resolve().parent / "backend"
+    if str(backend_root) not in sys.path:
+        sys.path.insert(0, str(backend_root))
+    from app.services.reference_range import extract_reference_interval
+
+    records = db["document_records"]
+    query = {
+        "$or": [
+            {"extractedFields.referenceRange": {"$exists": True}},
+            {"extractedFields.referenceIntervals": {"$exists": True}},
+        ]
+    }
+    for document in list(records.find(query, {"extractedFields": 1})):
+        fields = document.get("extractedFields") or []
+        changed = False
+        for field in fields:
+            legacy = field.pop("referenceRange", None)
+            legacy_array = field.pop("referenceIntervals", None)
+            if legacy is None and legacy_array is None:
+                continue
+            changed = True
+            if field.get("referenceInterval"):
+                continue
+            interval = extract_reference_interval(
+                legacy if legacy is not None else legacy_array
+            )
+            if interval:
+                field["referenceInterval"] = interval
+        if changed:
+            records.update_one(
+                {"_id": document["_id"]},
+                {"$set": {"extractedFields": fields}},
+            )
+
+
+def normalize_master_document_types(db: Database) -> None:
+    """Ensure masters carry both the unique type and its broader category."""
+    masters = db["document_master_data"]
+    query = {
+        "$or": [
+            {"documentType": {"$exists": False}},
+            {"documentTypeCategory": {"$exists": False}},
+        ]
+    }
+    for master in list(masters.find(query, {"documentType": 1, "documentTypeCategory": 1})):
+        updates: dict[str, Any] = {}
+        legacy_category = master.get("documentTypeCategory")
+        if not master.get("documentType"):
+            if isinstance(legacy_category, str) and re.fullmatch(
+                r"[A-Z0-9]+(_[A-Z0-9]+)*", legacy_category
+            ):
+                updates["documentType"] = legacy_category
+            else:
+                updates["documentType"] = "MEDICAL_BLOOD_REPORT"
+        if not master.get("documentTypeCategory"):
+            updates["documentTypeCategory"] = "MEDICAL"
+        if updates:
+            masters.update_one({"_id": master["_id"]}, {"$set": updates})
+
+
+def normalize_master_indexes(db: Database) -> None:
+    """Drop the old unique category index; a category can have many document types."""
+    masters = db["document_master_data"]
+    for name, info in masters.index_information().items():
+        if info.get("key") == [("documentTypeCategory", ASCENDING)] and info.get("unique"):
+            masters.drop_index(name)
+            break
+
+
+def normalize_validation_statuses(db: Database) -> None:
+    """Map unknown validation statuses to INVALID before the validator is applied.
+
+    The model allows VALID, INVALID, NOT_VALIDATED and NOT_APPLICABLE; only values
+    outside that set are normalized.
     """
     records = db["document_records"]
     query = {
@@ -582,27 +639,139 @@ def master_field(
     code: str,
     name: str,
     recognized: list[str],
-    standard_unit: str,
-    accepted_units: list[str],
+    standard_unit: str = "",
+    accepted_units: list[str] | None = None,
 ) -> dict[str, Any]:
-    return {
+    field: dict[str, Any] = {
         "fieldCode": code,
         "fieldName": name,
         "recognizedNames": recognized,
         "dataType": "NUMBER",
-        "unit": {"standardUnit": standard_unit, "acceptedUnits": accepted_units},
-        "validation": {
-            "isRequired": True,
-            "min": 0,
-            "max": None,
-            "minLength": None,
-            "maxLength": None,
-            "decimalPlaces": None,
-            "allowNegative": False,
-            "allowZero": True,
-            "allowedValues": [],
-        },
     }
+    # Ratio-style results have no physical unit; omit it instead of storing "".
+    if standard_unit:
+        field["unit"] = {
+            "standardUnit": standard_unit,
+            "acceptedUnits": accepted_units or [],
+        }
+    return field
+
+
+# Every investigation printed in `Blood Reports (1)_edited.pdf`, in report order.
+# The AI extractor can only return field codes that exist in this master, so a
+# field must be listed here (or added through Master data UI) to be extracted.
+BLOOD_REPORT_MASTER_FIELDS: list[dict[str, Any]] = [
+    master_field("HBA1C", "HbA1c",
+                 ["HbA1c", "HBA1C", "Glycated Hemoglobin"], "%", ["%"]),
+    master_field("WBC_COUNT", "Total Leukocyte Count",
+                 ["Total Leukocyte Count", "TLC", "WBC", "WBC Count",
+                  "Total WBC Count", "White Blood Cell Count"],
+                 "10³/µL", ["X 10³/uL", "10³/uL", "cells/µL", "/µL"]),
+    master_field("RBC_COUNT", "Total Red Blood Cell Count",
+                 ["Total Red Blood Cell Count", "RBC", "RBC Count",
+                  "Total RBC Count", "Red Blood Cell Count"],
+                 "10¹²/L", ["X10¹²/L", "10^12/L", "million cells/µL"]),
+    master_field("HAEMOGLOBIN", "Haemoglobin",
+                 ["Hb", "Hemoglobin", "Haemoglobin", "HGB"], "g/dL", ["g/dL", "g/dl", "gm/dL"]),
+    master_field("HAEMATOCRIT", "Haematocrit",
+                 ["HCT", "Haematocrit", "Hematocrit", "PCV", "Packed Cell Volume"], "%", ["%"]),
+    master_field("MCV", "Mean Corpuscular Volume",
+                 ["Mean Corpuscular Volume (MCV)", "MCV"], "fL", ["fl", "fL"]),
+    master_field("MCH", "Mean Corpuscular Hemoglobin",
+                 ["Mean Corpuscular Hemoglobin (MCH)", "MCH"], "pg", ["pg"]),
+    master_field("MCHC", "Mean Corpuscular Hemoglobin Concentration",
+                 ["MCHC"], "g/dL", ["g/dL", "g/dl"]),
+    master_field("PLATELET_COUNT", "Platelet Count",
+                 ["Platelet Count", "Platelets"], "10³/µL", ["X 10³/uL", "10³/uL", "cells/µL"]),
+    master_field("NEUTROPHILS", "Neutrophils",
+                 ["Neutrophils", "Polymorphs", "PMN"], "%", ["%"]),
+    master_field("LYMPHOCYTES", "Lymphocytes", ["Lymphocytes"], "%", ["%"]),
+    master_field("MONOCYTES", "Monocytes", ["Monocytes"], "%", ["%"]),
+    master_field("EOSINOPHILS", "Eosinophils", ["Eosinophils"], "%", ["%"]),
+    master_field("BASOPHILS", "Basophils", ["Basophils"], "%", ["%"]),
+    master_field("T3_TOTAL", "Total T3",
+                 ["T3 - Total", "Total T3", "T3"], "ng/mL", ["ng/ml", "ng/mL"]),
+    master_field("T4_TOTAL", "Total T4",
+                 ["T4 -Total", "T4 - Total", "Total T4", "T4"], "µg/dL",
+                 ["ug/dL", "µg/dl", "mcg/dL"]),
+    master_field("TSH", "Thyroid Stimulating Hormone",
+                 ["Thyroid stimulating hormone (TSH)", "TSH", "Thyroid Stimulating Hormone"],
+                 "µIU/mL", ["uIU/mL", "µIU/ml", "mIU/L"]),
+    master_field("VITAMIN_B12", "Vitamin B12", ["Vitamin B12", "B12"], "pg/mL", ["pg/ml", "pg/mL"]),
+    master_field("RANDOM_BLOOD_GLUCOSE", "Random Blood Glucose",
+                 ["Random Blood Glucose", "RBS", "Random Blood Sugar"], "mg/dL", ["mg/dl", "mg/dL"]),
+    master_field("TOTAL_CHOLESTEROL", "Total Cholesterol",
+                 ["S.Total Cholesterol", "Total Cholesterol", "Serum Total Cholesterol"],
+                 "mg/dL", ["mg/dl", "mg/dL"]),
+    master_field("TRIGLYCERIDES", "Triglycerides",
+                 ["S.Triglycerides", "Triglycerides", "Serum Triglycerides"],
+                 "mg/dL", ["mg/dl", "mg/dL"]),
+    master_field("HDL", "HDL Cholesterol",
+                 ["S.HDL", "HDL", "HDL Cholesterol", "High Density Lipoprotein"],
+                 "mg/dL", ["mg/dl", "mg/dL"]),
+    master_field("VLDL", "VLDL Cholesterol",
+                 ["VLDL", "VLDL Cholesterol", "Very Low Density Lipoprotein"],
+                 "mg/dL", ["mg/dl", "mg/dL"]),
+    master_field("LDL", "LDL Cholesterol",
+                 ["S.LDL", "LDL", "LDL Cholesterol", "Low Density Lipoprotein"],
+                 "mg/dL", ["mg/dl", "mg/dL"]),
+    master_field("TOTAL_CHOL_HDL_RATIO", "Total Cholesterol / HDL Ratio",
+                 ["T.Chol/HDL", "Total Cholesterol/HDL", "Cholesterol HDL Ratio"], "ratio", ["ratio"]),
+    master_field("LDL_HDL_RATIO", "LDL / HDL Ratio",
+                 ["LDL/HDL", "LDL HDL Ratio"], "ratio", ["ratio"]),
+    master_field("VITAMIN_D3", "Vitamin D3",
+                 ["Vitamin - D3", "Vitamin D3", "25-OH Vitamin D", "25 Hydroxy Vitamin D"],
+                 "ng/mL", ["ng/ml", "ng/mL"]),
+    master_field("BILIRUBIN_TOTAL", "Total Bilirubin",
+                 ["S. Bilirubin T", "Total Bilirubin", "Bilirubin Total", "Serum Bilirubin Total"],
+                 "mg/dL", ["mg/dl", "mg/dL"]),
+    master_field("BILIRUBIN_DIRECT", "Direct Bilirubin",
+                 ["S. Bilirubin D", "Direct Bilirubin", "Bilirubin Direct"],
+                 "mg/dL", ["mg/dl", "mg/dL"]),
+    master_field("TOTAL_PROTEIN", "Total Protein",
+                 ["S.Total Protein", "Total Protein", "Serum Total Protein"], "g/dL", ["gm/dL", "g/dl"]),
+    master_field("ALBUMIN", "Albumin",
+                 ["S.Albumin", "Albumin", "Serum Albumin"], "g/dL", ["gm/dL", "g/dl"]),
+    master_field("GLOBULIN", "Globulin", ["Globulin"], "g/dL", ["gm/dL", "g/dl"]),
+    master_field("AG_RATIO", "A/G Ratio",
+                 ["A/G Ratio", "AG Ratio", "Albumin Globulin Ratio"], "ratio", ["ratio"]),
+    master_field("SGOT_AST", "SGOT / AST",
+                 ["SGOT/AST", "AST", "SGOT", "Aspartate Aminotransferase"], "U/L", ["U/l", "IU/L"]),
+    master_field("SGPT_ALT", "SGPT / ALT",
+                 ["SGPT /ALT", "SGPT/ALT", "ALT", "SGPT", "Alanine Aminotransferase"],
+                 "U/L", ["U/l", "IU/L"]),
+    master_field("ALKALINE_PHOSPHATASE", "Alkaline Phosphatase",
+                 ["S.Alkaline Phosphatase", "Alkaline Phosphatase", "ALP"], "U/L", ["U/l", "IU/L"]),
+    master_field("CALCIUM", "Calcium",
+                 ["S. Calcium", "Calcium", "Serum Calcium"], "mg/dL", ["mg/dl", "mg/dL"]),
+    master_field("BLOOD_UREA", "Blood Urea", ["Blood Urea"], "mg/dL", ["mg/dl", "mg/dL"]),
+    master_field("CREATININE", "Creatinine",
+                 ["S.Creatinine", "Creatinine", "Serum Creatinine"], "mg/dL", ["mg/dl", "mg/dL"]),
+]
+
+
+def build_blood_report_master(existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the Blood Report master, preserving its audit identity when present."""
+    existing = existing or {}
+    return {
+        "_id": MASTER_ID,
+        "documentType": "MEDICAL_BLOOD_REPORT",
+        "documentTypeCategory": "MEDICAL",
+        "documentName": existing.get("documentName") or "Blood Report",
+        "fields": BLOOD_REPORT_MASTER_FIELDS,
+        "isActive": True,
+        "isDeleted": False,
+        "createdBy": existing.get("createdBy") or USER_ID,
+        "createdAt": existing.get("createdAt") or utc("2026-11-20T10:00:00.000Z"),
+        "updatedBy": existing.get("updatedBy") or USER_ID,
+        "updatedAt": datetime.now(timezone.utc),
+    }
+
+
+def sync_blood_report_master(db: Database) -> None:
+    """Idempotently sync the active master with every investigation in the sample report."""
+    existing = db["document_master_data"].find_one({"_id": MASTER_ID})
+    upsert(db, "document_master_data", build_blood_report_master(existing))
 
 
 def extracted_field(
@@ -614,12 +783,13 @@ def extracted_field(
     confidence: float,
     corrected_value: float | None = None,
     comments: str | None = None,
+    reference_interval: str | None = None,
 ) -> dict[str, Any]:
     field: dict[str, Any] = {
         "fieldCode": code,
         "fieldName": name,
         "dataType": "NUMBER",
-        "extractedValue": value,
+        "extractedValue": str(value),
         "unit": unit,
         "extractionSource": {
             "method": "OCR_AI",
@@ -631,7 +801,10 @@ def extracted_field(
             "status": "VALID",
             "validatedAt": utc("2026-11-23T09:35:00.000Z"),
         },
+        "correction": None,
     }
+    if reference_interval:
+        field["referenceInterval"] = reference_interval
     if corrected_value is not None:
         field["correction"] = {
             "correctedValue": corrected_value,
@@ -678,29 +851,8 @@ def seed(db: Database) -> None:
         "updatedAt": utc("2026-11-20T10:00:00.000Z"),
     })
 
-    # Master data definition: one Blood Report master with three fields.
-    upsert(db, "document_master_data", {
-        "_id": MASTER_ID,
-        "documentType": "MEDICAL_BLOOD_REPORT",
-        "documentTypeCategory": "MEDICAL_BLOOD_REPORT",
-        "documentName": "Blood Report",
-        "fields": [
-            master_field("WBC_COUNT", "White Blood Cell Count",
-                         ["WBC", "WBC Count", "TLC", "Total Leukocyte Count"],
-                         "cells/µL", ["cells/µL", "10³/µL"]),
-            master_field("RBC_COUNT", "Red Blood Cell Count",
-                         ["RBC", "RBC Count", "Total RBC Count"],
-                         "million cells/µL", ["million cells/µL"]),
-            master_field("HAEMOGLOBIN", "Haemoglobin", ["Hb", "HGB"],
-                         "g/dL", ["g/dL"]),
-        ],
-        "isActive": True,
-        "isDeleted": False,
-        "createdBy": USER_ID,
-        "createdAt": utc("2026-11-20T10:00:00.000Z"),
-        "updatedBy": USER_ID,
-        "updatedAt": utc("2026-11-20T10:00:00.000Z"),
-    })
+    # Master data definition: every investigation in the sample Blood Report.
+    sync_blood_report_master(db)
 
     # Transactional record: one uploaded Blood Report with a corrected WBC value.
     upsert(db, "document_records", {
@@ -721,11 +873,14 @@ def seed(db: Database) -> None:
         },
         "extractedFields": [
             extracted_field("WBC_COUNT", "White Blood Cell Count", 850, "cells/µL",
-                            "WBC Count: 850 cells/µL", 0.78, corrected_value=8500),
+                            "WBC Count: 850 cells/µL", 0.78, corrected_value=8500,
+                            reference_interval="4000 - 11000 cells/µL"),
             extracted_field("RBC_COUNT", "Red Blood Cell Count", 3.2,
-                            "million cells/µL", "RBC Count: 3.2 million cells/µL", 0.97),
+                            "million cells/µL", "RBC Count: 3.2 million cells/µL", 0.97,
+                            reference_interval="4.5 - 5.5 million cells/µL"),
             extracted_field("HAEMOGLOBIN", "Haemoglobin", 13.5, "g/dL",
-                            "Haemoglobin: 13.5 g/dL", 0.99),
+                            "Haemoglobin: 13.5 g/dL", 0.99,
+                            reference_interval="Male: 13.0 - 17.0 g/dL; Female: 12.0 - 15.0 g/dL"),
         ],
         "review": {"status": "IN_REVIEW", "reviewedBy": None, "reviewedAt": None},
         "isDeleted": False,
@@ -822,10 +977,14 @@ def main() -> None:
     # Normalize before collMod applies stricter validators.
     normalize_validation_statuses(db)
     normalize_extraction_sources(db)
+    normalize_extracted_values(db)
+    normalize_reference_intervals(db)
+    normalize_master_document_types(db)
+    normalize_master_indexes(db)
 
     ensure_collection(db, "document_master_data", MASTER_VALIDATOR, [
-        IndexModel([("documentType", ASCENDING)], unique=True),
-        IndexModel([("documentTypeCategory", ASCENDING)], unique=True, sparse=True),
+        IndexModel([("documentType", ASCENDING)], unique=True, sparse=True),
+        IndexModel([("documentTypeCategory", ASCENDING)]),
         IndexModel([("isActive", ASCENDING), ("isDeleted", ASCENDING)]),
     ])
     ensure_collection(db, "document_records", RECORD_VALIDATOR, [

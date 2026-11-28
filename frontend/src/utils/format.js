@@ -6,24 +6,6 @@ export function formatBytes(bytes = 0) {
   return `${value.toFixed(value >= 10 || index === 0 ? 0 : 1)} ${units[index]}`
 }
 
-export function formatNumber(value) {
-  if (value === null || value === undefined) return '—'
-  return typeof value === 'number' ? value.toLocaleString() : String(value)
-}
-
-export function formatReferenceRange(range) {
-  if (!range) return ''
-  const min = range.min
-  const max = range.max
-  const unit = range.unit ? ` ${range.unit}` : ''
-  if (min !== null && min !== undefined && max !== null && max !== undefined) {
-    return `${min} – ${max}${unit}`
-  }
-  if (min !== null && min !== undefined) return `≥ ${min}${unit}`
-  if (max !== null && max !== undefined) return `≤ ${max}${unit}`
-  return range.displayText || '—'
-}
-
 export function downloadFile(filename, content, type = 'application/json') {
   const blob = new Blob([content], { type })
   const url = URL.createObjectURL(blob)

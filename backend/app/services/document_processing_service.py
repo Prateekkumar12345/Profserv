@@ -6,8 +6,10 @@ document is created only after AI extraction succeeds, with datatype-only
 validation, and points back to the raw extraction through `rawExtractionId`.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from app.core.config import Settings
 from app.schemas.extraction import ExtractionResult
 from app.services import document_record_store
 from app.services.document_extractor import DocumentExtractor
+from app.services.document_file_store import DocumentFileStore
 from app.services.document_master_store import get_active_master
 from app.services.entity_store import get_entity
 from app.services.lab_report_mapper import map_to_lab_report
@@ -65,11 +68,13 @@ class DocumentProcessingService:
         settings: Settings,
         extractor: DocumentExtractor,
         store: RawExtractionStore,
+        file_store: DocumentFileStore | None = None,
         llm_extractor: LlmFieldExtractor | None = None,
     ) -> None:
         self.settings = settings
         self.extractor = extractor
         self.store = store
+        self.file_store = file_store or DocumentFileStore()
         self.llm_extractor = llm_extractor or LlmFieldExtractor(settings)
 
     def _extract_ai_fields(
@@ -121,13 +126,6 @@ class DocumentProcessingService:
                 )
         return result
 
-    @property
-    def upload_dir(self) -> Path:
-        path = Path(self.settings.UPLOAD_DIR)
-        if not path.is_absolute():
-            path = Path(__file__).resolve().parents[2] / path
-        return path
-
     async def start_upload(
         self,
         file: UploadFile,
@@ -137,8 +135,8 @@ class DocumentProcessingService:
         user_id: str | ObjectId,
         entity_type: str | None = None,
         entity_id: str | ObjectId | None = None,
-    ) -> tuple[ObjectId, Path]:
-        """Validate, persist the file and create the raw extraction in UPLOADED."""
+    ) -> tuple[ObjectId, ObjectId]:
+        """Validate, persist the file to GridFS and create the raw extraction."""
         filename = safe_filename(file.filename)
         suffix = validate_extension(filename, self.settings.allowed_extensions_set)
 
@@ -156,11 +154,16 @@ class DocumentProcessingService:
 
         extraction_id = ObjectId()
         stored_name = f"{extraction_id}_{filename}"
-        self.upload_dir.mkdir(parents=True, exist_ok=True)
-        file_path = self.upload_dir / stored_name
-        file_path.write_bytes(data)
-
-        file_url = f"{self.settings.DOCUMENT_STORAGE_BASE_URL.rstrip('/')}/{stored_name}"
+        gridfs_id = self.file_store.put(
+            data,
+            stored_name,
+            metadata={
+                "kind": "original",
+                "rawExtractionId": extraction_id,
+                "organizationId": ObjectId(str(organization_id)),
+            },
+        )
+        file_url = self.file_store.make_url(gridfs_id)
         method = "PYMUPDF" if suffix == ".pdf" else "PYTHON_DOCX"
         try:
             self.store.start(
@@ -175,31 +178,62 @@ class DocumentProcessingService:
                 entity_type=entity_type,
                 entity_id=entity_id,
                 extraction_method=method,
+                gridfs_id=gridfs_id,
             )
         except Exception:
-            file_path.unlink(missing_ok=True)
+            self.file_store.delete(gridfs_id)
             raise
-        return extraction_id, file_path
+        return extraction_id, gridfs_id
 
-    async def process_upload(
+    def process_upload(
         self,
         extraction_id: ObjectId,
-        file_path: Path,
+        file_id: ObjectId | str,
         *,
         organization_id: str | ObjectId,
         user_id: str | ObjectId,
         entity_type: str | None = None,
         entity_id: str | ObjectId | None = None,
     ) -> None:
-        """Background task: text extraction -> AI fields -> datatype validation -> record."""
+        """Run upload processing off the API event loop.
+
+        FastAPI executes synchronous background tasks in a threadpool. Keeping
+        this callable synchronous is what lets status/entity endpoints keep
+        responding while a large PDF or a slow AI call is being processed.
+        """
+        asyncio.run(
+            self._process_upload(
+                extraction_id,
+                file_id,
+                organization_id=organization_id,
+                user_id=user_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+            )
+        )
+
+    async def _process_upload(
+        self,
+        extraction_id: ObjectId,
+        file_id: ObjectId | str,
+        *,
+        organization_id: str | ObjectId,
+        user_id: str | ObjectId,
+        entity_type: str | None = None,
+        entity_id: str | ObjectId | None = None,
+    ) -> None:
+        """Coroutine body for :meth:`process_upload`."""
         try:
-            with file_path.open("rb") as handle:
-                upload = UploadFile(
-                    filename=file_path.name.split("_", 1)[-1], file=handle
-                )
-                result = await self.extractor.extract_upload(
-                    upload, raw_extraction_id=extraction_id, store=self.store
-                )
+            raw = self.store.get(extraction_id) or {}
+            file_info = raw.get("documentFile") or {}
+            filename = file_info.get("fileName", "document")
+            stored = self.file_store.read(file_id)
+            if stored is None:
+                raise LookupError("The uploaded file is no longer available in GridFS.")
+            upload = UploadFile(filename=filename, file=BytesIO(stored[0]))
+            result = await self.extractor.extract_upload(
+                upload, raw_extraction_id=extraction_id, store=self.store
+            )
             raw = self.store.get(extraction_id) or {}
             ai_fields = self._extract_ai_fields(
                 extraction_id,
@@ -216,6 +250,8 @@ class DocumentProcessingService:
                 entity_id=entity_id,
                 llm_result=ai_fields,
             )
+            # Only now is there a stored document record for the UI to open.
+            self.store.complete(extraction_id, warnings=result.warnings)
         except Exception as exc:
             logger.exception("Processing failed for raw extraction %s", extraction_id)
             self.store.fail(
@@ -262,10 +298,11 @@ class DocumentProcessingService:
             extraction_method=details.get("extractionMethod")
             or ("PYMUPDF" if suffix == ".pdf" else "PYTHON_DOCX"),
             previous_document_record_id=record["_id"],
+            gridfs_id=self.file_store.file_id(file),
         )
         return extraction_id, source["rawExtractedContent"]
 
-    async def process_reprocess(
+    def process_reprocess(
         self,
         extraction_id: ObjectId,
         raw_text: str,
@@ -275,7 +312,29 @@ class DocumentProcessingService:
         entity_type: str | None = None,
         entity_id: str | ObjectId | None = None,
     ) -> None:
-        """Background task: reuse stored text, re-extract fields and revalidate."""
+        """Run reprocessing off the API event loop (see :meth:`process_upload`)."""
+        asyncio.run(
+            self._process_reprocess(
+                extraction_id,
+                raw_text,
+                organization_id=organization_id,
+                user_id=user_id,
+                entity_type=entity_type,
+                entity_id=entity_id,
+            )
+        )
+
+    async def _process_reprocess(
+        self,
+        extraction_id: ObjectId,
+        raw_text: str,
+        *,
+        organization_id: str | ObjectId,
+        user_id: str | ObjectId,
+        entity_type: str | None = None,
+        entity_id: str | ObjectId | None = None,
+    ) -> None:
+        """Coroutine body for :meth:`process_reprocess`."""
         try:
             raw = self.store.get(extraction_id, organization_id)
             if raw is None:
@@ -331,11 +390,15 @@ class DocumentProcessingService:
         entity_type: str | None = None,
         entity_id: str | ObjectId | None = None,
         file_url: str | None = None,
+        gridfs_id: ObjectId | str | None = None,
         llm_result: LlmExtractionResult | None = None,
     ) -> ObjectId:
         raw = self.store.get(extraction_id, organization_id)
+        stored_file = (raw or {}).get("documentFile") or {}
         if file_url is None:
-            file_url = (raw or {}).get("documentFile", {}).get("fileUrl", "")
+            file_url = stored_file.get("fileUrl", "")
+        if gridfs_id is None:
+            gridfs_id = self.file_store.file_id(stored_file)
         master_id = (raw or {}).get("documentMasterId") or self.settings.DEFAULT_DOCUMENT_MASTER_ID
         return document_record_store.create_from_result(
             organization_id=organization_id,
@@ -343,6 +406,7 @@ class DocumentProcessingService:
             document_master_id=master_id,
             result=result,
             file_url=file_url,
+            gridfs_id=gridfs_id,
             entity_type=entity_type,
             entity_id=entity_id,
             created_by=user_id,

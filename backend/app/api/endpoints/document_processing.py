@@ -93,7 +93,7 @@ async def upload_document(
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
     try:
-        extraction_id, file_path = await service.start_upload(
+        extraction_id, file_id = await service.start_upload(
             file,
             document_master_id=document_master_id,
             organization_id=ctx.organization_id,
@@ -107,7 +107,7 @@ async def upload_document(
     background_tasks.add_task(
         service.process_upload,
         extraction_id,
-        file_path,
+        file_id,
         organization_id=ctx.organization_id,
         user_id=ctx.user_id,
         entity_type=entity_type,

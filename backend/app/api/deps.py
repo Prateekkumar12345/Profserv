@@ -8,12 +8,14 @@ from fastapi import Header, HTTPException, status
 
 from app.core.config import Settings, get_settings
 from app.services.document_extractor import DocumentExtractor
+from app.services.document_file_store import DocumentFileStore
 from app.services.document_processing_service import DocumentProcessingService
 from app.services.llm_field_extractor import LlmFieldExtractor
 from app.services.raw_extraction_store import RawExtractionStore
 
 _extractor: DocumentExtractor | None = None
 _store: RawExtractionStore | None = None
+_file_store: DocumentFileStore | None = None
 _processing_service: DocumentProcessingService | None = None
 _llm_extractor: LlmFieldExtractor | None = None
 
@@ -68,6 +70,14 @@ def get_raw_extraction_store() -> RawExtractionStore:
     return _store
 
 
+def get_document_file_store() -> DocumentFileStore:
+    """Return a shared GridFS store for original and annotated PDFs."""
+    global _file_store
+    if _file_store is None:
+        _file_store = DocumentFileStore()
+    return _file_store
+
+
 def get_llm_field_extractor() -> LlmFieldExtractor:
     """Return a shared Azure OpenAI field extractor (lazy client creation)."""
     global _llm_extractor
@@ -83,6 +93,7 @@ def get_document_processing_service() -> DocumentProcessingService:
             settings=get_settings(),
             extractor=get_document_extractor(),
             store=get_raw_extraction_store(),
+            file_store=get_document_file_store(),
             llm_extractor=get_llm_field_extractor(),
         )
     return _processing_service

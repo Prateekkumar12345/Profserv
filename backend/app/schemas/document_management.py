@@ -73,25 +73,14 @@ class UnitModel(BaseModel):
     acceptedUnits: list[str] = Field(default_factory=list)
 
 
-class ValidationModel(BaseModel):
-    isRequired: bool
-    min: float | None = None
-    max: float | None = None
-    minLength: int | None = None
-    maxLength: int | None = None
-    decimalPlaces: int | None = None
-    allowNegative: bool | None = None
-    allowZero: bool | None = None
-    allowedValues: list[str] = Field(default_factory=list)
-
-
 class MasterFieldModel(BaseModel):
+    """Definition-only field metadata used by the AI to recognize a test."""
+
     fieldCode: str
     fieldName: str
     dataType: str
     recognizedNames: list[str] = Field(default_factory=list)
     unit: UnitModel | None = None
-    validation: ValidationModel
 
 
 class DocumentMasterDetail(DocumentMasterSummary):
@@ -108,7 +97,6 @@ class MasterFieldsUpdate(BaseModel):
 class UploadData(BaseModel):
     processingJobId: str
     status: str
-    previousDocumentRecordId: str | None = None
 
 
 class JobStatusData(BaseModel):

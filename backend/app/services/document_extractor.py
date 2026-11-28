@@ -9,7 +9,7 @@ from bson import ObjectId
 from fastapi import UploadFile
 
 from app.core.config import Settings
-from app.schemas.extraction import ExtractedTable, ExtractionResult, TextPage
+from app.schemas.extraction import ExtractedImage, ExtractedTable, ExtractionResult, TextPage
 from app.services.docx_extractor import extract_docx
 from app.services.lab_report_mapper import map_to_lab_report
 from app.services.models import RawDocument
@@ -68,6 +68,7 @@ class DocumentExtractor:
         *,
         raw_extraction_id: ObjectId | None = None,
         store: RawExtractionStore | None = None,
+        include_lab_report: bool = True,
     ) -> ExtractionResult:
         filename = safe_filename(file.filename)
         suffix = validate_extension(filename, self.settings.allowed_extensions_set)
@@ -97,19 +98,36 @@ class DocumentExtractor:
                 if extracted_pages == 0:
                     raise RuntimeError("No text could be extracted from the document.")
 
-            if store:
-                store.set_status(raw_extraction_id, "PROCESSING")
-
-            result = self._build_result(document)
-
-            if store:
-                store.set_status(raw_extraction_id, "PROCESSING")
-                store.complete(raw_extraction_id, warnings=result.warnings)
-
+            result = self._build_result(document, include_lab_report=include_lab_report)
+            # Do not mark the job COMPLETED here: AI extraction and record
+            # creation still run after text parsing. The processing service
+            # completes the job once the document record exists.
             result.rawExtractionId = str(raw_extraction_id) if raw_extraction_id else None
             return result
         finally:
             temp_path.unlink(missing_ok=True)
+
+    def extract_bytes(
+        self,
+        data: bytes,
+        filename: str,
+        *,
+        size: int | None = None,
+        include_lab_report: bool = True,
+    ) -> ExtractionResult:
+        """Parse bytes already loaded from GridFS without using UPLOAD_DIR."""
+        name = safe_filename(filename)
+        suffix = validate_extension(name, self.settings.allowed_extensions_set)
+        file_size = int(size if size is not None else len(data))
+        validate_size(file_size, self.settings.max_upload_bytes)
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(data)
+            temp_path = Path(tmp.name)
+        try:
+            document = self._parse(temp_path, name, suffix, file_size)
+        finally:
+            temp_path.unlink(missing_ok=True)
+        return self._build_result(document, include_lab_report=include_lab_report)
 
     def _parse(self, path: Path, filename: str, suffix: str, size: int) -> RawDocument:
         if suffix == ".pdf":
@@ -129,7 +147,12 @@ class DocumentExtractor:
             warnings=warnings,
         )
 
-    def _build_result(self, document: RawDocument) -> ExtractionResult:
+    def _build_result(
+        self,
+        document: RawDocument,
+        *,
+        include_lab_report: bool = True,
+    ) -> ExtractionResult:
         lines: list[str] = []
         seen_metadata: set[str] = set()
 
@@ -143,32 +166,38 @@ class DocumentExtractor:
                     seen_metadata.add(key)
                 lines.append(line)
 
-        tables: list[ExtractedTable] = []
-        table_index = 0
-        for page in document.pages:
-            for rows in page.tables:
-                tables.append(
-                    ExtractedTable(
-                        page=page.page_number,
-                        index=table_index,
-                        rows=rows,
+        lab_report = None
+        investigations = 0
+        if include_lab_report:
+            tables: list[ExtractedTable] = []
+            table_index = 0
+            for page in document.pages:
+                for rows in page.tables:
+                    tables.append(
+                        ExtractedTable(
+                            page=page.page_number,
+                            index=table_index,
+                            rows=rows,
+                        )
                     )
-                )
-                table_index += 1
+                    table_index += 1
 
-        key_values = extract_key_values(lines)
+            key_values = extract_key_values(lines)
 
-        lab_report = map_to_lab_report(
-            lines=lines,
-            key_values=key_values,
-            tables=tables,
-        )
+            lab_report = map_to_lab_report(
+                lines=lines,
+                key_values=key_values,
+                tables=tables,
+            )
+            investigations = sum(
+                len(section.investigations) for section in lab_report.reportSections
+            )
 
         logger.info(
             "Extracted %s: %s lines, %s investigations",
             document.filename,
             len(lines),
-            sum(len(section.investigations) for section in lab_report.reportSections),
+            investigations,
         )
 
         return ExtractionResult(
@@ -176,8 +205,26 @@ class DocumentExtractor:
             fileType=document.file_type,
             sizeBytes=document.size_bytes,
             pageCount=len(document.pages) or None,
+            imageCount=sum(len(page.images) for page in document.pages),
             rawText=document.raw_text,
-            pages=[TextPage(page=p.page_number, text=p.text) for p in document.pages],
+            pages=[
+                TextPage(
+                    page=page.page_number,
+                    text=page.text,
+                    hasTextLayer=page.has_text_layer,
+                    ocrUsed=page.ocr_used,
+                    images=[
+                        ExtractedImage(
+                            xref=image.xref,
+                            width=image.width,
+                            height=image.height,
+                            bbox=list(image.bbox) if image.bbox else None,
+                        )
+                        for image in page.images
+                    ],
+                )
+                for page in document.pages
+            ],
             lines=lines,
             labReport=lab_report,
             warnings=document.warnings,

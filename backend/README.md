@@ -36,20 +36,26 @@ backend/
 │   ├── services/
 │   │   ├── document_master_store.py   # active master definitions
 │   │   ├── document_record_store.py   # structured records, corrections, reviews
-│   │   ├── document_processing_service.py # async upload/reprocess orchestration
+│   │   ├── document_processing_service.py # threadpool upload/reprocess orchestration
+│   │   ├── document_file_store.py     # GridFS originals/annotated PDFs
 │   │   ├── entity_store.py            # entity lookup + document counts
 │   │   ├── document_extractor.py# orchestration + temp file lifecycle
-│   │   ├── pdf_extractor.py     # pdfplumber -> pypdf -> OCR fallback
+│   │   ├── pdf_extractor.py     # PyMuPDF -> pdfplumber/pypdf -> OCR fallback
 │   │   ├── docx_extractor.py    # paragraphs + tables in document order
 │   │   ├── text_analyzer.py     # numbers, key-values, lab-row detection
 │   │   ├── lab_report_mapper.py # text -> LAB_REPORT structure
 │   │   ├── llm_field_extractor.py # Azure OpenAI master-aligned field extraction
 │   │   ├── reference_range.py     # AI range -> {min, max, unit, displayText}
 │   │   ├── raw_extraction_store.py # document_raw_extractions lifecycle persistence
+│   │   ├── pdf_annotator.py       # result-only PDF review markers
 │   │   └── models.py            # internal dataclasses + reference interval parser
 │   └── utils/
 │       ├── file_utils.py        # extension/size validation
+│       ├── serialization.py     # MongoDB/API JSON normalization
 │       └── text_utils.py        # text normalization
+├── scripts/
+│   ├── migrate_uploads_to_gridfs.py # one-time legacy upload migration
+│   └── repair_blood_report_records.py # in-place re-extraction for older records
 ├── requirements.txt
 ├── .env.example
 └── README.md
@@ -76,6 +82,7 @@ Open <http://localhost:8000/docs> for interactive Swagger UI.
 | GET | `/api/v1/health` | Health + supported formats |
 | POST | `/api/v1/extract` | Upload one `.pdf`/`.docx` as form field `file` |
 | POST | `/api/v1/extract/batch` | Upload many files as form field `files` |
+| POST | `/api/v1/extract/inspect` | Parse in memory only: raw text per page + embedded image inventory; no lab-report mapping, DB record or retained file |
 
 ### Document management APIs (`/api`)
 
@@ -109,18 +116,29 @@ the APIs. There is no `start-review` endpoint.
 `/api/document-processing/upload` accepts `file`, `documentMasterId` and optional
 `entityName` (reuses an entity with that name or creates a patient entity). The
 UI dropdown also sends `entityType`/`entityId` so an exact database entity is
-linked even when names repeat. The original file is saved under `UPLOAD_DIR`; a
-`document_raw_extractions` record is created in `UPLOADED` before the
+linked even when names repeat. The original file is saved to the GridFS bucket
+`document_files` (configurable with `GRIDFS_BUCKET_NAME`); `documentFile.fileUrl`
+uses `gridfs://<bucket>/<fileId>` and `documentFile.gridfsId` holds the same id.
+A `document_raw_extractions` record is created in `UPLOADED` before the
 background task runs. Reprocessing reuses the stored raw text, creates a new
 raw extraction with `previousDocumentRecordId`, and creates a new
-`document_records` document linked by `rawExtractionId`.
+`document_records` document linked by `rawExtractionId`. Upload and reprocessing
+work runs in a threadpool via synchronous background callables, so status,
+entity and master endpoints continue responding while AI extraction is in progress.
 
 `GET /api/document-records/{id}/annotated-pdf` returns an inline PDF copy (never
-modifying the stored original) with a rounded red circle around the first text
-occurrence of each AI field's `sourceText`, falling back to its extracted/converted
-value. It is cached under `UPLOAD_DIR` and rebuilt when the source PDF changes;
-`X-Annotated-Fields` and `X-Annotation-Marks` headers report the counts. DOCX
-records return 400 (there is no inline PDF to mark).
+modifying the stored original) with a rounded red circle around the first
+occurrence of each field's effective result value inside the report's Result
+column. Investigation names and normal reference ranges are deliberately
+excluded. Generated PDFs are cached in the same GridFS bucket and rebuilt when
+the source file or extracted fields change; `X-Annotated-Fields` and
+`X-Annotation-Marks` headers report the counts. DOCX records return 400 (there
+is no inline PDF to mark).
+
+Existing `local://uploads/...` records still work through a read-only fallback.
+Run `python scripts/migrate_uploads_to_gridfs.py` once to copy them into GridFS and
+update the metadata; add `--delete-local` to remove the migrated local files
+after verification.
 
 Organization scoping uses `DEFAULT_ORGANIZATION_ID`; send `X-Organization-Id`
 and `X-User-Id` headers to act as another organization/reviewer. There is no
@@ -129,12 +147,16 @@ authentication layer yet, so these headers are not trusted in production.
 ### AI field extraction (Azure OpenAI)
 
 Upload and reprocess also run an AI pass over the **verbatim stored raw text**,
-constrained to the field codes of the active document master:
+constrained to the field codes of the active document master. The seeded Blood
+Report master includes all 39 investigations from `Blood Reports (1)_edited.pdf`
+(HbA1c, CBC, thyroid, vitamin B12, glucose, lipid, vitamin D, LFT, calcium and
+renal profiles). An investigation must exist as a master field for the AI to return it.
 
 1. The master's `fieldCode`, `fieldName`, `recognizedNames`, unit and datatype
-   are sent as a JSON schema; the model may only return those field codes.
-   Min/max, length, allowed-value and other validation metadata are never sent
-   to the model.
+   are sent as a JSON schema; the model may only return those field codes. Master
+   fields are definition-only: they carry no validation rules and no reference
+   intervals. The AI finds each interval from the uploaded report's context and
+   layout.
 2. LLM values replace deterministic matches with the same `fieldCode`. By
    default (`AI_FIELD_EXTRACTION_REQUIRED=true`) deterministic matching is
    skipped entirely, so a record only contains values the AI actually stated.
@@ -150,10 +172,13 @@ constrained to the field codes of the active document master:
    Heuristic fields keep `method: "TEXT_AI"`.
 4. For every investigation the AI also reads the report's own **Normal Reference
    Range** / Biological Reference Interval and returns it with the field. The
-   backend stores it on `document_records.extractedFields[].referenceRange` as
-   `{min, max, unit, displayText, ranges?}` (for `<10` / `>10`, the open side is
-   `null`). This is reference-only metadata and is never applied to the value or
-   to `aiValidationResult`.
+   backend stores it on `document_records.extractedFields[].referenceInterval`
+   as one verbatim string, e.g.
+   `"Desirable Level: <200 mg/dL; Borderline: 200 - 239 mg/dL"`. Labels,
+   comparison operators, values and units are preserved; nothing is converted to
+   numeric `min`/`max` fields. The master definition stays generic and contains
+   no interval data. This is reference-only metadata and is never applied to the
+   value or to `aiValidationResult`.
 5. `GET /api/document-records/{id}` also returns `rawText` from the linked raw
    extraction, used by the frontend's side-by-side review panel.
 
@@ -185,6 +210,19 @@ restore the old fail-safe heuristic fallback.
 deployments. The parser accepts fenced JSON, reasoning-model wrappers and
 several field-array shapes. The `/api/v1` extract endpoints are unchanged and
 remain deterministic text extraction only.
+
+Records created before the master contained every investigation (or before the
+"extract every matching investigation" prompt update) can be upgraded in place:
+
+```powershell
+cd backend
+python -B scripts/repair_blood_report_records.py
+```
+
+Pass one or more record IDs to repair only those records. The script reuses the
+stored report text, re-parses the source PDF for page numbers, calls the AI pass
+once per distinct report text, and replaces `extractedFields` without changing
+review state or corrections.
 
 Both `/api/v1/extract` upload endpoints also accept optional form fields `organizationId`,
 `documentMasterId`, `entityType`, `entityId` and `createdBy`; omitted values use
@@ -234,8 +272,13 @@ curl -X POST "http://localhost:8000/api/v1/extract" `
 
 ## Notes
 
-- `/api/v1/extract` streams uploads to a temporary file and deletes it after parsing. `/api/document-processing/upload` keeps the binary under `UPLOAD_DIR` so reprocessing can reuse it. MongoDB only stores metadata (`documentFile.fileUrl`) plus the verbatim extracted text and lifecycle status in `profserv.document_raw_extractions`; `document_records.rawExtractionId` points to that raw extraction.
+- `/api/v1/extract` streams uploads to a temporary file and deletes it after parsing. `/api/document-processing/upload` stores the binary in GridFS so reprocessing and annotated PDFs can reuse it. MongoDB stores metadata (`documentFile.fileUrl`, `documentFile.gridfsId`) plus the verbatim extracted text and lifecycle status in `profserv.document_raw_extractions`; `document_records.rawExtractionId` points to that raw extraction. `UPLOAD_DIR` is only a compatibility fallback for unmigrated legacy records.
 - PDF text extraction uses PyMuPDF first, with pdfplumber/pypdf fallbacks. DOCX uses python-docx.
+  Each `ExtractionResult.pages[]` entry also reports `hasTextLayer`, `ocrUsed` and an
+  `images[]` inventory (`xref`, `width`, `height`, `bbox`) from PyMuPDF, with a
+  top-level `imageCount`. `/api/v1/extract/inspect` exposes this without persisting
+  anything or running lab-report mapping (`labReport` is `null`), which is useful for
+  checking how a PDF's text layer and embedded images behave.
 - Text extraction and structuring are deterministic regex/heuristic based and work offline.
   The required Azure OpenAI pass supplies *master-aligned field values* on document
   upload/reprocess; it never changes the `/api/v1` response contract. Deterministic
@@ -244,9 +287,10 @@ curl -X POST "http://localhost:8000/api/v1/extract" `
   `MULTIPLE` (`2.0-7.5 X 10³/uL (40-80%)`) exactly as described in the data model.
   They are descriptive only: `aiValidationResult` checks datatype matching and
   never marks an out-of-range RBC/WBC result as `INVALID`. Transactional records
-  additionally carry the per-investigation range extracted by the AI at
-  `document_records.extractedFields[].referenceRange` (`min`/`max`), which the
-  review UI displays next to each value.
+  additionally carry the per-investigation interval extracted by the AI at
+  `document_records.extractedFields[].referenceInterval` (one verbatim string,
+  never numeric `min`/`max`). Master definitions contain no interval data;
+  the lab-specific text comes from the uploaded report.
 - Scanned PDFs have no text layer. Install Poppler + Tesseract, uncomment the optional requirements,
   and set `OCR_ENABLED=true` (and optionally `TESSERACT_CMD`) in `.env`.
 - Old `.doc` files are not supported; save them as `.docx` first.

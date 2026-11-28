@@ -7,27 +7,11 @@ import {
   rejectDocument,
   revalidateField,
 } from '../../api/documentManagement'
-import { copyText, downloadFile, formatReferenceRange } from '../../utils/format'
+import { copyText, downloadFile } from '../../utils/format'
+import { parseInput, stringify } from '../../utils/value'
 import Spinner from '../Spinner'
 import ReviewMetrics from '../ReviewMetrics'
-
-function stringify(value) {
-  if (value === null || value === undefined) return ''
-  if (typeof value === 'object') return JSON.stringify(value)
-  return String(value)
-}
-
-function parseInput(raw) {
-  const trimmed = String(raw ?? '').trim()
-  if (/^[{[]/.test(trimmed) && /[}\]]$/.test(trimmed)) {
-    try {
-      return JSON.parse(trimmed)
-    } catch {
-      // Let the backend validate malformed JSON as a plain string.
-    }
-  }
-  return raw
-}
+import RecognizedNames from '../RecognizedNames'
 
 export default function RecordDetail({ recordId, onBack }) {
   const [record, setRecord] = useState(null)
@@ -39,6 +23,8 @@ export default function RecordDetail({ recordId, onBack }) {
   const [comments, setComments] = useState({})
   const [leftTab, setLeftTab] = useState('raw')
   const [previewUrl, setPreviewUrl] = useState('')
+  const [annotationLoading, setAnnotationLoading] = useState(false)
+  const [annotationError, setAnnotationError] = useState('')
   const [markedFields, setMarkedFields] = useState(0)
   const [annotationMarks, setAnnotationMarks] = useState(0)
   const [copied, setCopied] = useState(false)
@@ -82,17 +68,21 @@ export default function RecordDetail({ recordId, onBack }) {
         ),
       )
       setComments({})
-      setLeftTab('raw')
       setCopied(false)
 
       revokePreview()
       setPreviewUrl('')
       setMarkedFields(0)
       setAnnotationMarks(0)
+      setAnnotationError('')
 
-      // The PDF tab is a bonus; raw text stays visible by default so the full
-      // extracted document is always available in the workspace.
-      if (/\.pdf$/i.test(data.documentFile?.fileName || '')) {
+      const isPdf = /\.pdf$/i.test(data.documentFile?.fileName || '')
+      setLeftTab(isPdf ? 'document' : 'raw')
+      setAnnotationLoading(isPdf)
+
+      // PDFs open on the annotated document first; raw text remains available
+      // as a tab for users who want the verbatim extraction.
+      if (isPdf) {
         try {
           const annotation = await getAnnotatedPdf(id)
           if (!mountedRef.current) {
@@ -103,8 +93,14 @@ export default function RecordDetail({ recordId, onBack }) {
           setPreviewUrl(annotation.url)
           setMarkedFields(annotation.markedFields)
           setAnnotationMarks(annotation.marks)
-        } catch {
-          // Keep the raw-text view if annotations cannot be generated.
+          setLeftTab('document')
+        } catch (err) {
+          if (mountedRef.current) {
+            setAnnotationError(err.message || 'Annotated PDF could not be generated.')
+            setLeftTab('raw')
+          }
+        } finally {
+          if (mountedRef.current) setAnnotationLoading(false)
         }
       }
 
@@ -138,12 +134,12 @@ export default function RecordDetail({ recordId, onBack }) {
 
   const rawText = record?.rawText || ''
   const sourceName = record?.documentFile?.fileName || ''
+  const isPdf = /\.pdf$/i.test(sourceName)
   const fields = record?.extractedFields || []
   const aiFieldCount = fields.filter(
     (field) => field.extractionSource?.provider === 'AZURE_OPENAI',
   ).length
-  const referenceRangeCount = fields.filter((field) => field.referenceRange).length
-  const ai = fields.length ? { extractedFieldCount: aiFieldCount || fields.length, referenceRangeCount } : null
+  const ai = fields.length ? { extractedFieldCount: aiFieldCount || fields.length } : null
 
   const handleCopy = async () => {
     setCopied(await copyText(rawText))
@@ -205,7 +201,7 @@ export default function RecordDetail({ recordId, onBack }) {
               <span className="panel-kicker">HUMAN-IN-THE-LOOP REVIEW</span>
               <h2>Record review</h2>
               <p className="muted">
-                Full raw text and source PDF alongside master-aligned AI fields and actions
+                Annotated PDF with result values circled, alongside master-aligned AI fields and actions
               </p>
             </div>
             <div className="split-header__meta">
@@ -225,11 +221,21 @@ export default function RecordDetail({ recordId, onBack }) {
                   <span className="pane-index">01</span>
                   <div>
                     <strong>Source evidence</strong>
-                    <span>Raw text and circled PDF values</span>
+                    <span>Annotated PDF with raw text available in a tab</span>
                   </div>
                 </div>
                 <div className="split-pane__controls">
                   <div className="segmented">
+                    {isPdf && (
+                      <button
+                        type="button"
+                        className={leftTab === 'document' ? 'is-active' : ''}
+                        disabled={!previewUrl}
+                        onClick={() => setLeftTab('document')}
+                      >
+                        {annotationLoading ? <><Spinner small /> Preparing…</> : 'Annotated PDF'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={leftTab === 'raw' ? 'is-active' : ''}
@@ -237,15 +243,6 @@ export default function RecordDetail({ recordId, onBack }) {
                     >
                       Raw text
                     </button>
-                    {previewUrl && (
-                      <button
-                        type="button"
-                        className={leftTab === 'document' ? 'is-active' : ''}
-                        onClick={() => setLeftTab('document')}
-                      >
-                        Document
-                      </button>
-                    )}
                   </div>
                   {markedFields > 0 && (
                     <span
@@ -259,12 +256,47 @@ export default function RecordDetail({ recordId, onBack }) {
               </div>
 
               <div className="split-pane__body">
-                {leftTab === 'document' && previewUrl ? (
-                  <iframe
-                    className="pdf-frame"
-                    src={previewUrl}
-                    title="Annotated document"
-                  />
+                {leftTab === 'document' ? (
+                  previewUrl ? (
+                    <div className="pdf-review">
+                      <div className="raw-panel-toolbar">
+                        <a
+                          className="button button--small button--ghost"
+                          href={previewUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Open in new tab
+                        </a>
+                        <a
+                          className="button button--small button--ghost"
+                          href={previewUrl}
+                          download={`${sourceName.replace(/\.[^.]+$/, '') || 'document'}_ai_review.pdf`}
+                        >
+                          Download PDF
+                        </a>
+                        <span className="toolbar__info">
+                          {markedFields} circled value{markedFields === 1 ? '' : 's'}
+                          {annotationMarks > markedFields ? ` · ${annotationMarks} marks` : ''}
+                        </span>
+                      </div>
+                      <iframe
+                        className="pdf-frame"
+                        src={previewUrl}
+                        title="Annotated document"
+                      />
+                    </div>
+                  ) : (
+                    <div className="empty-state">
+                      {annotationLoading ? (
+                        <>
+                          <Spinner small /> Preparing annotated PDF…
+                        </>
+                      ) : (
+                        annotationError || 'No annotated PDF is available for this record.'
+                      )}
+                    </div>
+                  )
                 ) : (
                   <>
                     <div className="raw-panel-toolbar">
@@ -350,9 +382,6 @@ export default function RecordDetail({ recordId, onBack }) {
                       <strong>AI extracted fields</strong>
                       <span>
                         {ai.extractedFieldCount} values
-                        {ai.referenceRangeCount > 0
-                          ? ` · ${ai.referenceRangeCount} reference ranges`
-                          : ''}
                         {markedFields > 0
                           ? ` · ${markedFields} circled in PDF${
                               annotationMarks > markedFields
@@ -419,18 +448,6 @@ export default function RecordDetail({ recordId, onBack }) {
                             <span className="micro-label">Extracted value</span>
                             <div className="field-card__value">{stringify(effective) || '—'}</div>
                           </div>
-
-                          {field.referenceRange && (
-                            <div
-                              className="field-card__reference"
-                              title={field.referenceRange.displayText || ''}
-                            >
-                              <span className="micro-label">Normal reference range</span>
-                              <span className="field-card__reference-value">
-                                {formatReferenceRange(field.referenceRange)}
-                              </span>
-                            </div>
-                          )}
 
                           {sourceText && (
                             <div className="field-card__evidence">
@@ -514,6 +531,10 @@ export default function RecordDetail({ recordId, onBack }) {
                               >
                                 Revalidate
                               </button>
+                              <RecognizedNames
+                                fieldCode={field.fieldCode}
+                                names={field.recognizedNames}
+                              />
                             </div>
                           </div>
                         </article>

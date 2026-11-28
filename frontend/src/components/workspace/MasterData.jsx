@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   getMaster,
   listMasters,
@@ -21,7 +21,9 @@ function textToNames(value) {
 
 function toDraftFields(fields = []) {
   return fields.map((field) => ({
-    ...field,
+    fieldCode: field.fieldCode || '',
+    fieldName: field.fieldName || '',
+    dataType: field.dataType || 'STRING',
     _key: nextKey(),
     recognizedNames: [...(field.recognizedNames || [])],
     unit: field.unit
@@ -30,7 +32,6 @@ function toDraftFields(fields = []) {
           acceptedUnits: [...(field.unit.acceptedUnits || [])],
         }
       : null,
-    validation: field.validation || { isRequired: true },
   }))
 }
 
@@ -42,7 +43,6 @@ function blankField() {
     dataType: 'STRING',
     recognizedNames: [],
     unit: null,
-    validation: { isRequired: true },
   }
 }
 
@@ -59,6 +59,188 @@ function patchUnit(field, key, value) {
   }
 }
 
+function matchesSearch(field, term) {
+  if (!term) return true
+  const values = [
+    field.fieldName,
+    field.fieldCode,
+    field.dataType,
+    field.unit?.standardUnit,
+    ...(field.recognizedNames || []),
+    ...(field.unit?.acceptedUnits || []),
+  ]
+  return values.some((value) => String(value || '').toLowerCase().includes(term))
+}
+
+function toggleKey(setter, key) {
+  setter((current) => {
+    const next = new Set(current)
+    if (next.has(key)) next.delete(key)
+    else next.add(key)
+    return next
+  })
+}
+
+function viewFieldKey(field, index) {
+  return `${field.fieldCode || 'field'}-${index}`
+}
+
+function ChipList({ items, empty = '—', variant = '' }) {
+  if (!items?.length) return <span className="muted">{empty}</span>
+  return (
+    <span className={`chip-list${variant ? ` chip-list--${variant}` : ''}`}>
+      {items.map((item, index) => (
+        <span className="ui-chip" key={`${item}-${index}`}>
+          {item}
+        </span>
+      ))}
+    </span>
+  )
+}
+
+function FieldRow({ field, index, expanded, onToggle }) {
+  const aliases = field.recognizedNames || []
+
+  return (
+    <article className={`master-field-row${expanded ? ' is-expanded' : ''}`}>
+      <button
+        type="button"
+        className="master-field-row__toggle"
+        aria-expanded={expanded}
+        onClick={onToggle}
+      >
+        <span className="master-field-row__number">{String(index + 1).padStart(2, '0')}</span>
+        <span className="master-field-row__main">
+          <strong>{field.fieldName || 'Untitled field'}</strong>
+          <code>{field.fieldCode || 'NO_CODE'}</code>
+        </span>
+        <span className="expand-chevron">{expanded ? '⌃' : '⌄'}</span>
+      </button>
+
+      {expanded && (
+        <div className="master-field-row__body">
+          <div className="master-field-row__section">
+            <span className="master-field-row__label">Data type</span>
+            <ChipList items={field.dataType ? [field.dataType] : []} empty="—" />
+          </div>
+
+          <div className="master-field-row__section">
+            <span className="master-field-row__label">Recognized names</span>
+            <ChipList items={aliases} empty="No aliases configured" />
+          </div>
+
+          <div className="master-field-row__grid">
+            <div className="master-field-row__section">
+              <span className="master-field-row__label">Standard unit</span>
+              <span className="master-field-row__value">
+                {field.unit?.standardUnit || <span className="muted">Not set</span>}
+              </span>
+            </div>
+            <div className="master-field-row__section">
+              <span className="master-field-row__label">Accepted units</span>
+              <ChipList items={field.unit?.acceptedUnits} empty="None" />
+            </div>
+          </div>
+        </div>
+      )}
+    </article>
+  )
+}
+
+function FieldEditorRow({ field, index, expanded, onToggle, onChange, onDelete }) {
+  const incomplete = !String(field.fieldName || '').trim() || !String(field.fieldCode || '').trim()
+
+  return (
+    <article className={`field-editor-row${expanded ? ' is-expanded' : ''}`}>
+      <div className="field-editor-row__head">
+        <button
+          type="button"
+          className="field-editor-row__toggle"
+          aria-expanded={expanded}
+          onClick={onToggle}
+        >
+          <span className="field-editor-row__number">{index + 1}</span>
+          <span className="field-editor-row__main">
+            <strong>{field.fieldName || 'New field'}</strong>
+            <code>{field.fieldCode || 'NO CODE'}</code>
+            {incomplete && <span className="field-editor-row__flag">Needs details</span>}
+          </span>
+          <span className="expand-chevron">{expanded ? '⌃' : '⌄'}</span>
+        </button>
+        <button type="button" className="button button--small button--danger" onClick={onDelete}>
+          Remove
+        </button>
+      </div>
+
+      {expanded && (
+        <div className="field-editor-row__body">
+          <div className="field-editor-grid">
+            <label className="field">
+              <span>Field name</span>
+              <input
+                className="input"
+                value={field.fieldName}
+                placeholder="e.g. Haemoglobin"
+                onChange={(event) => onChange({ fieldName: event.target.value })}
+              />
+            </label>
+            <label className="field">
+              <span>Field code</span>
+              <input
+                className="input"
+                value={field.fieldCode}
+                placeholder="e.g. HAEMOGLOBIN"
+                onChange={(event) => onChange({ fieldCode: event.target.value.toUpperCase() })}
+              />
+            </label>
+            <label className="field">
+              <span>Data type</span>
+              <select
+                className="select"
+                value={field.dataType}
+                onChange={(event) => onChange({ dataType: event.target.value })}
+              >
+                {DATA_TYPES.map((type) => (
+                  <option key={type} value={type}>{type}</option>
+                ))}
+              </select>
+            </label>
+            <label className="field field-editor-grid__wide">
+              <span>Recognized names</span>
+              <input
+                className="input"
+                value={textToNames(field.recognizedNames).join(', ')}
+                placeholder="Hb, Hemoglobin, HGB"
+                onChange={(event) => onChange({ recognizedNames: textToNames(event.target.value) })}
+              />
+              <small className="field__hint">Comma-separated aliases used for matching.</small>
+            </label>
+            <label className="field">
+              <span>Standard unit</span>
+              <input
+                className="input"
+                value={field.unit?.standardUnit || ''}
+                placeholder="g/dL"
+                onChange={(event) => onChange({ unit: patchUnit(field, 'standardUnit', event.target.value) })}
+              />
+            </label>
+            <label className="field field-editor-grid__wide">
+              <span>Accepted units</span>
+              <input
+                className="input"
+                value={textToNames(field.unit?.acceptedUnits).join(', ')}
+                placeholder="gm/dL, g/dl"
+                onChange={(event) => onChange({ unit: patchUnit(field, 'acceptedUnits', event.target.value) })}
+              />
+              <small className="field__hint">Comma-separated unit variations found in reports.</small>
+            </label>
+          </div>
+        </div>
+      )}
+    </article>
+  )
+}
+
 export default function MasterData() {
   const masters = useAsync()
   const detail = useAsync()
@@ -66,6 +248,9 @@ export default function MasterData() {
   const [documentType, setDocumentType] = useState('')
   const [appliedType, setAppliedType] = useState('')
   const [selectedId, setSelectedId] = useState('')
+  const [fieldSearch, setFieldSearch] = useState('')
+  const [expandedViewKeys, setExpandedViewKeys] = useState(() => new Set())
+  const [expandedDraftKeys, setExpandedDraftKeys] = useState(() => new Set())
   const [editMode, setEditMode] = useState(false)
   const [draftName, setDraftName] = useState('')
   const [draftFields, setDraftFields] = useState([])
@@ -88,16 +273,35 @@ export default function MasterData() {
     if (!master) return
     setDraftName(master.documentName || '')
     setDraftFields(toDraftFields(master.fields))
+    setFieldSearch('')
+    setExpandedViewKeys(new Set())
+    setExpandedDraftKeys(new Set())
     setEditMode(false)
     setSaveError('')
   }, [master])
 
   const items = masters.data?.data || []
+  const normalizedSearch = fieldSearch.trim().toLowerCase()
+
+  const visibleMasterFields = useMemo(
+    () =>
+      (master?.fields || [])
+        .map((field, index) => ({ field, index }))
+        .filter(({ field }) => matchesSearch(field, normalizedSearch)),
+    [master, normalizedSearch],
+  )
+
+  const visibleDraftFields = useMemo(
+    () =>
+      draftFields
+        .map((field, index) => ({ field, index }))
+        .filter(({ field }) => matchesSearch(field, normalizedSearch)),
+    [draftFields, normalizedSearch],
+  )
+
   const canSave =
     draftFields.length > 0 &&
-    draftFields.every(
-      (field) => field.fieldCode.trim() && field.fieldName.trim(),
-    )
+    draftFields.every((field) => field.fieldCode.trim() && field.fieldName.trim())
 
   const changeField = (index, patch) => {
     setDraftFields((current) =>
@@ -105,9 +309,19 @@ export default function MasterData() {
     )
   }
 
+  const addField = () => {
+    const field = blankField()
+    setDraftFields((current) => [...current, field])
+    setFieldSearch('')
+    setExpandedDraftKeys((current) => new Set(current).add(field._key))
+  }
+
   const startEdit = () => {
     setDraftName(master?.documentName || '')
     setDraftFields(toDraftFields(master?.fields))
+    setFieldSearch('')
+    setExpandedViewKeys(new Set())
+    setExpandedDraftKeys(new Set())
     setSaveError('')
     setSaveNotice('')
     setEditMode(true)
@@ -116,6 +330,9 @@ export default function MasterData() {
   const cancelEdit = () => {
     setDraftName(master?.documentName || '')
     setDraftFields(toDraftFields(master?.fields))
+    setFieldSearch('')
+    setExpandedViewKeys(new Set())
+    setExpandedDraftKeys(new Set())
     setSaveError('')
     setSaveNotice('')
     setEditMode(false)
@@ -138,6 +355,24 @@ export default function MasterData() {
     } finally {
       setSaving(false)
     }
+  }
+
+  const totalFields = editMode ? draftFields.length : master?.fields?.length || 0
+  const visibleCount = editMode ? visibleDraftFields.length : visibleMasterFields.length
+
+  const expandVisibleFields = () => {
+    if (editMode) {
+      setExpandedDraftKeys(new Set(visibleDraftFields.map(({ field }) => field._key)))
+    } else {
+      setExpandedViewKeys(
+        new Set(visibleMasterFields.map(({ field, index }) => viewFieldKey(field, index))),
+      )
+    }
+  }
+
+  const collapseVisibleFields = () => {
+    if (editMode) setExpandedDraftKeys(new Set())
+    else setExpandedViewKeys(new Set())
   }
 
   return (
@@ -164,43 +399,46 @@ export default function MasterData() {
 
       <div className="section-block">
         <div className="section-heading">
-          <span className="section-label">Active document masters</span>
+          <div className="section-heading__copy">
+            <span className="section-label">Active document masters</span>
+            <span className="section-sublabel">Choose a schema to inspect or edit its field definitions.</span>
+          </div>
           {masters.loading && <Spinner small />}
         </div>
         <div className="filter-panel">
           <div className="controls">
-          <label className="field field--inline">
-            <span>Document type</span>
-            <input
-              className="input"
-              value={documentType}
-              placeholder="e.g. LAB_REPORT (optional)"
-              onChange={(event) => setDocumentType(event.target.value)}
-            />
-          </label>
-          <button
-            type="button"
-            className="button button--small button--ghost"
-            onClick={() => {
-              setAppliedType(documentType.trim())
-              setSelectedId('')
-            }}
-          >
-            Apply filter
-          </button>
-          {appliedType && (
+            <label className="field field--inline">
+              <span>Document type</span>
+              <input
+                className="input"
+                value={documentType}
+                placeholder="e.g. LAB_REPORT (optional)"
+                onChange={(event) => setDocumentType(event.target.value)}
+              />
+            </label>
             <button
               type="button"
               className="button button--small button--ghost"
               onClick={() => {
-                setDocumentType('')
-                setAppliedType('')
+                setAppliedType(documentType.trim())
                 setSelectedId('')
               }}
             >
-              Clear
+              Apply filter
             </button>
-          )}
+            {appliedType && (
+              <button
+                type="button"
+                className="button button--small button--ghost"
+                onClick={() => {
+                  setDocumentType('')
+                  setAppliedType('')
+                  setSelectedId('')
+                }}
+              >
+                Clear
+              </button>
+            )}
           </div>
         </div>
 
@@ -213,7 +451,6 @@ export default function MasterData() {
                 <tr>
                   <th>Master</th>
                   <th>Document type</th>
-                  <th>ID</th>
                   <th />
                 </tr>
               </thead>
@@ -222,8 +459,7 @@ export default function MasterData() {
                   <tr key={item.documentMasterId}>
                     <td><strong>{item.documentName || '—'}</strong></td>
                     <td>{item.documentType || '—'}</td>
-                    <td><code>{item.documentMasterId}</code></td>
-                    <td>
+                    <td className="table-actions">
                       <button
                         type="button"
                         className="button button--small"
@@ -255,11 +491,16 @@ export default function MasterData() {
               <strong>{master?.documentName || 'Master detail'}</strong>
               <span>{master?.documentType || '—'} · {master?.fields?.length || 0} fields</span>
             </div>
-            <code>{selectedId}</code>
+            <span className={`selection-banner__state${editMode ? ' is-editing' : ''}`}>
+              {editMode ? 'Editing draft' : 'Saved definition'}
+            </span>
           </div>
 
           <div className="section-heading">
-            <span className="section-label">Field definitions</span>
+            <div className="section-heading__copy">
+              <span className="section-label">Field definitions</span>
+              <span className="section-sublabel">Names, codes and matching hints used by extraction.</span>
+            </div>
             <div className="action-row">
               {editMode ? (
                 <>
@@ -301,10 +542,6 @@ export default function MasterData() {
             <>
               <div className="details-grid compact">
                 <div className="detail-field">
-                  <span className="detail-field__label">Master ID</span>
-                  <span className="detail-field__value"><code>{master.documentMasterId}</code></span>
-                </div>
-                <div className="detail-field">
                   <span className="detail-field__label">Document type</span>
                   <span className="detail-field__value">{master.documentType || '—'}</span>
                 </div>
@@ -317,7 +554,7 @@ export default function MasterData() {
               </div>
 
               {editMode && (
-                <label className="field edit-master-name">
+                <label className="field master-name-field">
                   <span>Master name</span>
                   <input
                     className="input"
@@ -327,143 +564,94 @@ export default function MasterData() {
                 </label>
               )}
 
+              {totalFields > 0 && (
+                <div className="field-search-bar">
+                  <label className="field field--inline">
+                    <span>Search fields</span>
+                    <input
+                      className="input"
+                      value={fieldSearch}
+                      placeholder="Name, code or recognized name"
+                      onChange={(event) => setFieldSearch(event.target.value)}
+                    />
+                  </label>
+                  <div className="field-search-bar__actions">
+                    <span className="toolbar__info">
+                      Showing {visibleCount} of {totalFields} fields
+                    </span>
+                    <button type="button" className="link-button" onClick={expandVisibleFields}>
+                      Expand all
+                    </button>
+                    <button type="button" className="link-button" onClick={collapseVisibleFields}>
+                      Collapse all
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {editMode ? (
                 <>
-                  <div className="table-wrap table-editor">
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          <th>Field name</th>
-                          <th>Code</th>
-                          <th>Type</th>
-                          <th>Recognized names</th>
-                          <th>Unit</th>
-                          <th>Accepted units</th>
-                          <th />
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {draftFields.map((field, index) => (
-                          <tr key={field._key}>
-                            <td>
-                              <input
-                                className="input input--compact"
-                                value={field.fieldName}
-                                placeholder="e.g. Haemoglobin"
-                                onChange={(event) => changeField(index, { fieldName: event.target.value })}
-                              />
-                            </td>
-                            <td>
-                              <input
-                                className="input input--compact"
-                                value={field.fieldCode}
-                                placeholder="e.g. HAEMOGLOBIN"
-                                onChange={(event) =>
-                                  changeField(index, { fieldCode: event.target.value.toUpperCase() })
-                                }
-                              />
-                            </td>
-                            <td>
-                              <select
-                                className="select"
-                                value={field.dataType}
-                                onChange={(event) => changeField(index, { dataType: event.target.value })}
-                              >
-                                {DATA_TYPES.map((type) => (
-                                  <option key={type} value={type}>{type}</option>
-                                ))}
-                              </select>
-                            </td>
-                            <td>
-                              <input
-                                className="input input--compact"
-                                value={textToNames(field.recognizedNames).join(', ')}
-                                placeholder="Hb, Hemoglobin"
-                                onChange={(event) =>
-                                  changeField(index, { recognizedNames: textToNames(event.target.value) })
-                                }
-                              />
-                            </td>
-                            <td>
-                              <input
-                                className="input input--compact"
-                                value={field.unit?.standardUnit || ''}
-                                placeholder="g/dL"
-                                onChange={(event) =>
-                                  changeField(index, { unit: patchUnit(field, 'standardUnit', event.target.value) })
-                                }
-                              />
-                            </td>
-                            <td>
-                              <input
-                                className="input input--compact"
-                                value={textToNames(field.unit?.acceptedUnits).join(', ')}
-                                placeholder="gm/dL, g/dl"
-                                onChange={(event) =>
-                                  changeField(index, { unit: patchUnit(field, 'acceptedUnits', event.target.value) })
-                                }
-                              />
-                            </td>
-                            <td>
-                              <button
-                                type="button"
-                                className="button button--small button--danger"
-                                onClick={() =>
-                                  setDraftFields((current) => current.filter((_, position) => position !== index))
-                                }
-                              >
-                                Delete
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                  <div className="callout callout--ai">
+                    <strong>Editing a draft.</strong> Changes are applied to future extractions only.
+                    Field codes must be unique and use uppercase letters, digits and underscores.
                   </div>
+
+                  {visibleDraftFields.length ? (
+                    <div className="field-editor-list">
+                      {visibleDraftFields.map(({ field, index }) => (
+                        <FieldEditorRow
+                          key={field._key}
+                          field={field}
+                          index={index}
+                          expanded={expandedDraftKeys.has(field._key)}
+                          onToggle={() => toggleKey(setExpandedDraftKeys, field._key)}
+                          onChange={(patch) => changeField(index, patch)}
+                          onDelete={() => {
+                            setDraftFields((current) =>
+                              current.filter((_, position) => position !== index),
+                            )
+                            setExpandedDraftKeys((current) => {
+                              const next = new Set(current)
+                              next.delete(field._key)
+                              return next
+                            })
+                          }}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="empty-state">
+                      {fieldSearch ? `No fields match “${fieldSearch}”.` : 'Add a field to start editing.'}
+                    </p>
+                  )}
+
                   <div className="action-row">
-                    <button
-                      type="button"
-                      className="button button--small"
-                      onClick={() => setDraftFields((current) => [...current, blankField()])}
-                    >
+                    <button type="button" className="button button--small" onClick={addField}>
                       Add field
                     </button>
                   </div>
-                  <p className="muted">
-                    Field codes must be unique and use uppercase letters, digits and underscores.
-                    Existing validation metadata is preserved; AI validation still checks datatype only.
-                    Changes apply to future extractions — existing records are not rewritten.
-                  </p>
                 </>
               ) : master.fields?.length ? (
-                <div className="table-wrap">
-                  <table className="data-table">
-                    <thead>
-                      <tr>
-                        <th>Field</th>
-                        <th>Code</th>
-                        <th>Type</th>
-                        <th>Recognized names</th>
-                        <th>Stored rules (reference only)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {master.fields.map((field, index) => (
-                        <tr key={`${field.fieldCode}-${index}`}>
-                          <td><strong>{field.fieldName || '—'}</strong></td>
-                          <td><code>{field.fieldCode || '—'}</code></td>
-                          <td>{field.dataType || '—'}</td>
-                          <td className="context-cell">{(field.recognizedNames || []).join(', ') || '—'}</td>
-                          <td><code className="validation-code">{JSON.stringify(field.validation || {})}</code></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  <p className="muted">
-                    AI validation checks datatype only. Min/max and other stored rules
-                    are reference metadata and are never applied to extracted values.
-                  </p>
-                </div>
+                <>
+                  {visibleMasterFields.length ? (
+                    <div className="master-field-list">
+                      {visibleMasterFields.map(({ field, index }) => {
+                        const key = viewFieldKey(field, index)
+                        return (
+                          <FieldRow
+                            key={key}
+                            field={field}
+                            index={index}
+                            expanded={expandedViewKeys.has(key)}
+                            onToggle={() => toggleKey(setExpandedViewKeys, key)}
+                          />
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <p className="empty-state">No fields match “{fieldSearch}”.</p>
+                  )}
+                </>
               ) : (
                 <p className="empty-state">This master has no configured fields.</p>
               )}

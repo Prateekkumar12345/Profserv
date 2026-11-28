@@ -44,5 +44,6 @@ Open <http://localhost:5173>, upload `samples/sample_blood_report.docx`, and cli
   (`RANGE` / `THRESHOLDS` / `MULTIPLE`)
 - `warnings` — e.g. scanned pages with no text layer
 
-No external AI service is needed; the mapper is deterministic and offline, with a
-clean seam (`backend/app/services/lab_report_mapper.py`) to swap in an LLM later.
+Field extraction uses Azure OpenAI over the verbatim stored report text and is
+constrained to the active document master. If AI is unavailable the processing job
+fails loudly instead of storing deterministic fallback fields.

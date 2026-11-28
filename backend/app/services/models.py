@@ -6,12 +6,25 @@ from app.schemas.lab_report import BiologicalReferenceInterval, InvestigationRes
 
 
 @dataclass
+class PageImage:
+    """An embedded/displayed PDF image instance reported by PyMuPDF."""
+
+    xref: int | None = None
+    width: int | None = None
+    height: int | None = None
+    bbox: tuple[float, float, float, float] | None = None
+
+
+@dataclass
 class PageContent:
     page_number: int
     text: str = ""
     tables: list[list[list[str]]] = field(default_factory=list)
     # Unmodified text as returned by the extractor (used for raw storage).
     raw_text: str = ""
+    images: list[PageImage] = field(default_factory=list)
+    has_text_layer: bool = True
+    ocr_used: bool = False
 
 
 @dataclass
@@ -37,9 +50,10 @@ class LlmFieldValue:
     unit: str | None = None
     sourceText: str | None = None
     confidence: float | None = None
-    # The report's own normal reference range for this investigation, never used
-    # to judge the reported value.
-    referenceRange: dict[str, Any] | None = None
+    # The report's own normal reference interval for this investigation, stored
+    # verbatim as text (labels, operators, values and units included). It is
+    # descriptive only and is never used to judge the reported value.
+    referenceInterval: str | None = None
 
 
 @dataclass

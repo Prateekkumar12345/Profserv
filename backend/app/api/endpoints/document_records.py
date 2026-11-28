@@ -1,5 +1,6 @@
 """Document record retrieval, correction, validation and review endpoints."""
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Annotated
@@ -11,10 +12,11 @@ from fastapi import (
     HTTPException,
     status,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 
 from app.api.deps import (
     RequestContext,
+    get_document_file_store,
     get_document_processing_service,
     get_raw_extraction_store,
     get_request_context,
@@ -29,8 +31,9 @@ from app.schemas.document_management import (
 )
 from app.core.config import settings
 from app.services import document_record_store
+from app.services.document_file_store import DocumentFileStore
 from app.services.document_processing_service import DocumentProcessingService
-from app.services.pdf_annotator import annotate_ai_fields
+from app.services.pdf_annotator import annotate_ai_fields_bytes
 from app.utils.file_utils import resolve_uploaded_path, safe_filename
 from app.utils.serialization import to_jsonable
 
@@ -47,6 +50,7 @@ ContextDep = Annotated[RequestContext, Depends(get_request_context)]
 ProcessingServiceDep = Annotated[
     DocumentProcessingService, Depends(get_document_processing_service)
 ]
+FileStoreDep = Annotated[DocumentFileStore, Depends(get_document_file_store)]
 
 
 def _get_record(document_record_id: str, ctx: RequestContext) -> dict:
@@ -77,9 +81,54 @@ def get_document_record(document_record_id: str, ctx: ContextDep):
     }
 
 
+def _load_source_pdf(
+    file_info: dict, filename: str, file_store: DocumentFileStore
+) -> tuple[bytes, str]:
+    """Read the original PDF from GridFS, with a fallback for legacy local files."""
+    file_id = file_store.file_id(file_info)
+    if file_id is not None:
+        stored = file_store.read(file_id)
+        if stored is not None:
+            return stored[0], str(file_id)
+
+    legacy = resolve_uploaded_path(file_info.get("fileUrl"), filename, _upload_dir())
+    if legacy is not None:
+        return legacy.read_bytes(), str(file_info.get("fileUrl") or filename)
+
+    raise HTTPException(
+        status.HTTP_404_NOT_FOUND, "The original PDF is no longer available."
+    )
+
+
+def _annotation_cache_key(source_key: str, fields: list[dict]) -> str:
+    payload = json.dumps(
+        {"version": "results-only-v1", "source": source_key, "fields": fields},
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _annotated_response(
+    content: bytes, filename: str, metadata: dict
+) -> Response:
+    download_name = safe_filename(f"{Path(filename).stem}_ai_review.pdf")
+    return Response(
+        content=content,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{download_name}"',
+            "X-Annotated-Fields": str(int(metadata.get("markedFields") or 0)),
+            "X-Annotation-Marks": str(int(metadata.get("marks") or 0)),
+        },
+    )
+
+
 @router.get("/{document_record_id}/annotated-pdf")
-def get_annotated_pdf(document_record_id: str, ctx: ContextDep):
-    """Serve a copy of the original PDF with AI-extracted fields circled."""
+def get_annotated_pdf(
+    document_record_id: str, ctx: ContextDep, file_store: FileStoreDep
+):
+    """Serve a GridFS copy of the original PDF with AI-extracted fields circled."""
     record = _get_record(document_record_id, ctx)
     raw = get_raw_extraction_store().get(record.get("rawExtractionId"), ctx.organization_id)
     file_info = (raw or {}).get("documentFile") or record.get("documentFile") or {}
@@ -89,49 +138,52 @@ def get_annotated_pdf(document_record_id: str, ctx: ContextDep):
             status.HTTP_400_BAD_REQUEST, "Only PDF documents can be annotated."
         )
 
-    upload_dir = _upload_dir()
-    source = resolve_uploaded_path(file_info.get("fileUrl"), filename, upload_dir)
-    if source is None:
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND, "The original PDF is no longer available."
-        )
-
-    record_id = safe_filename(document_record_id)
-    target = upload_dir / f"{record_id}_ai_annotated.pdf"
-    info_path = target.with_suffix(".json")
+    fields = record.get("extractedFields") or []
     try:
-        stale = (
-            not target.exists()
-            or not info_path.exists()
-            or source.stat().st_mtime > target.stat().st_mtime
+        source_bytes, source_key = _load_source_pdf(file_info, filename, file_store)
+        cache_key = _annotation_cache_key(source_key, fields)
+        cached_id = file_store.find_one(
+            {
+                "metadata.kind": "annotated",
+                "metadata.recordId": str(record["_id"]),
+                "metadata.cacheKey": cache_key,
+            }
         )
-        if stale:
-            marked, marks = annotate_ai_fields(
-                source, target, record.get("extractedFields") or []
-            )
-            info_path.write_text(
-                json.dumps({"markedFields": marked, "marks": marks}), encoding="utf-8"
-            )
-        else:
-            info = json.loads(info_path.read_text(encoding="utf-8"))
-            marked = int(info.get("markedFields", 0))
-            marks = int(info.get("marks", 0))
+        if cached_id is not None:
+            cached = file_store.read(cached_id)
+            if cached is not None:
+                return _annotated_response(cached[0], filename, cached[1])
+
+        output, marked, marks = annotate_ai_fields_bytes(source_bytes, fields)
+        metadata = {
+            "kind": "annotated",
+            "recordId": str(record["_id"]),
+            "sourceKey": source_key,
+            "cacheKey": cache_key,
+            "markedFields": marked,
+            "marks": marks,
+        }
+        annotated_id = file_store.put(
+            output,
+            f"{Path(filename).stem}_ai_review.pdf",
+            kind="annotated",
+            metadata=metadata,
+        )
+        file_store.delete_many(
+            {
+                "metadata.kind": "annotated",
+                "metadata.recordId": str(record["_id"]),
+                "_id": {"$ne": annotated_id},
+            }
+        )
+        return _annotated_response(output, filename, metadata)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             f"Could not annotate the PDF: {exc}",
         ) from exc
-
-    return FileResponse(
-        str(target),
-        media_type="application/pdf",
-        filename=f"{Path(filename).stem}_ai_review.pdf",
-        content_disposition_type="inline",
-        headers={
-            "X-Annotated-Fields": str(marked),
-            "X-Annotation-Marks": str(marks),
-        },
-    )
 
 
 @router.patch(

@@ -3,9 +3,10 @@
 import logging
 import re
 from pathlib import Path
+from typing import Any
 
 from app.core.config import settings
-from app.services.models import PageContent
+from app.services.models import PageContent, PageImage
 from app.utils.text_utils import clean_cell, normalize_text
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,31 @@ def _ocr_page(pdf_path: Path, page_number: int) -> str:
     except Exception as exc:  # pragma: no cover - depends on external binaries
         logger.warning("OCR failed for page %s: %s", page_number, exc)
         return ""
+
+
+def _page_images(page: Any) -> list[PageImage]:
+    """List displayed/embedded image instances reported by PyMuPDF."""
+    images: list[PageImage] = []
+    try:
+        for item in page.get_image_info(xrefs=True) or []:
+            bbox = item.get("bbox")
+            coords: tuple[float, float, float, float] | None = None
+            if bbox:
+                try:
+                    coords = tuple(round(float(value), 1) for value in bbox)  # type: ignore[assignment]
+                except (TypeError, ValueError):
+                    coords = None
+            images.append(
+                PageImage(
+                    xref=int(item.get("xref") or 0) or None,
+                    width=int(item.get("width") or 0) or None,
+                    height=int(item.get("height") or 0) or None,
+                    bbox=coords,
+                )
+            )
+    except Exception as exc:  # pragma: no cover - depends on PDF internals
+        logger.warning("Could not inspect embedded images: %s", exc)
+    return images
 
 
 def _text_based_table_rows(page) -> list[list[str]]:
@@ -88,14 +114,29 @@ def extract_pdf_with_pymupdf(path: Path) -> tuple[list[PageContent], list[str]]:
         for index, page in enumerate(document, start=1):
             raw = page.get_text("text") or ""
             text = normalize_text(raw)
+            has_text_layer = bool(raw.strip())
+            ocr_used = False
+            images = _page_images(page)
             if not text.strip() and settings.OCR_ENABLED:
                 text = normalize_text(_ocr_page(path, index))
+                ocr_used = bool(text.strip())
             if not text.strip():
+                image_note = f" {len(images)} embedded image(s) found." if images else ""
                 warnings.append(
-                    f"Page {index} has no extractable text (scanned image?). "
-                    "Enable OCR with OCR_ENABLED=true."
+                    f"Page {index} has no extractable text (likely image-only).{image_note} "
+                    "Enable OCR with OCR_ENABLED=true to read text inside images."
                 )
-            pages.append(PageContent(index, text, [], raw_text=raw))
+            pages.append(
+                PageContent(
+                    index,
+                    text,
+                    [],
+                    raw_text=raw,
+                    images=images,
+                    has_text_layer=has_text_layer,
+                    ocr_used=ocr_used,
+                )
+            )
 
     if not pages:
         warnings.append("PDF contains no pages.")
@@ -154,9 +195,12 @@ def _extract_with_pdfplumber(path: Path) -> tuple[list[PageContent], list[str]]:
                             f"Page {index}: table recovered with a text-based fallback."
                         )
 
+                has_text_layer = bool(text.strip())
+                ocr_used = False
                 if not text.strip() and settings.OCR_ENABLED:
                     text = normalize_text(_ocr_page(path, index))
-                    if text:
+                    ocr_used = bool(text.strip())
+                    if ocr_used:
                         warnings.append(f"Page {index} contained no text layer; OCR was used.")
 
                 if not text.strip():
@@ -165,7 +209,15 @@ def _extract_with_pdfplumber(path: Path) -> tuple[list[PageContent], list[str]]:
                         "It may be a scanned image (enable OCR with OCR_ENABLED=true)."
                     )
 
-                pages.append(PageContent(index, text, tables))
+                pages.append(
+                    PageContent(
+                        index,
+                        text,
+                        tables,
+                        has_text_layer=has_text_layer,
+                        ocr_used=ocr_used,
+                    )
+                )
         return pages, warnings
     except Exception as exc:
         logger.exception("pdfplumber failed to parse %s", path.name)
@@ -189,14 +241,25 @@ def _extract_with_pypdf(path: Path, warnings: list[str]) -> tuple[list[PageConte
         pages = []
         for index, page in enumerate(reader.pages, start=1):
             text = normalize_text(page.extract_text() or "")
+            has_text_layer = bool(text.strip())
+            ocr_used = False
             if not text.strip() and settings.OCR_ENABLED:
                 text = normalize_text(_ocr_page(path, index))
+                ocr_used = bool(text.strip())
             if not text.strip():
                 warnings.append(
                     f"Page {index} has no extractable text (scanned image?). "
                     "Enable OCR with OCR_ENABLED=true."
                 )
-            pages.append(PageContent(index, text, []))
+            pages.append(
+                PageContent(
+                    index,
+                    text,
+                    [],
+                    has_text_layer=has_text_layer,
+                    ocr_used=ocr_used,
+                )
+            )
         return pages, warnings
     except Exception as exc:
         raise RuntimeError(f"Unable to parse PDF: {exc}") from exc

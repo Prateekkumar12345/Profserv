@@ -12,8 +12,8 @@ from app.schemas.extraction import ExtractionResult
 from app.services.document_master_store import get_active_master, get_master
 from app.services.models import LlmExtractionResult
 from app.services.reference_range import (
+    extract_reference_interval,
     from_biological_reference_interval,
-    parse_reference_range,
 )
 from app.utils.serialization import to_jsonable
 
@@ -133,37 +133,20 @@ def _page_number_from_pages(pages: list[Any] | None, *fragments: Any) -> int:
     return 1
 
 
-def create_from_result(
+def build_extracted_fields(
     *,
-    organization_id: str | ObjectId,
-    raw_extraction_id: ObjectId,
-    document_master_id: str | ObjectId,
+    master: dict[str, Any],
     result: ExtractionResult,
-    file_url: str,
-    entity_type: str | None = None,
-    entity_id: str | ObjectId | None = None,
-    created_by: str | ObjectId | None = None,
     llm_result: LlmExtractionResult | None = None,
     ai_only: bool = False,
-) -> ObjectId:
-    """Create a document_records document from an AI extraction.
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Build stored ``extractedFields`` from an AI pass and, optionally, heuristics.
 
-    ``llm_result`` values are preferred: any field code proposed by the LLM
-    replaces the deterministic match for that code. When ``ai_only`` is true,
-    deterministic matching is skipped entirely so the record contains only
-    values explicitly proposed by the AI pass. ``aiValidationResult`` reflects
-    datatype matching only, never clinical or configured ranges. When the report
-    prints a Normal Reference Range for an investigation, its numeric ``min``
-    and ``max`` are stored on that field as ``referenceRange``. Every field's
-    ``extractionSource`` carries the 1-based ``pageNumber`` located from the
-    extracted page text; AI provenance lives only there, with no separate
-    ``aiFieldExtraction`` summary block.
+    Shared by new uploads and by ``replace_extracted_fields`` so a repair uses the
+    exact same provenance, page numbers, units and reference intervals as ingestion.
     """
-    master = get_active_master(document_master_id)
-    if master is None:
-        raise ValueError("Document master not found or inactive.")
-
-    now = _now()
+    now = now or _now()
 
     # Build LLM fields first so the deterministic matcher can skip duplicates.
     llm_fields: list[dict[str, Any]] = []
@@ -198,13 +181,14 @@ def create_from_result(
                 "fieldCode": proposed.fieldCode,
                 "fieldName": definition.get("fieldName") or proposed.fieldCode,
                 "dataType": definition.get("dataType") or "STRING",
-                "extractedValue": proposed.value,
+                "extractedValue": str(proposed.value),
                 "convertedValue": converted,
                 "extractionSource": source,
                 "aiValidationResult": {
                     "status": validate_value(definition, converted),
                     "validatedAt": now,
                 },
+                "correction": None,
             }
             # confidenceScore is a required-number property in the schema: omit
             # it entirely rather than storing null.
@@ -220,9 +204,9 @@ def create_from_result(
                 )
             if unit:
                 field["unit"] = str(unit)
-            reference_range = parse_reference_range(proposed.referenceRange)
-            if reference_range:
-                field["referenceRange"] = reference_range
+            reference_interval = extract_reference_interval(proposed.referenceInterval)
+            if reference_interval:
+                field["referenceInterval"] = reference_interval
             llm_fields.append(field)
             llm_codes.add(proposed.fieldCode)
 
@@ -250,7 +234,7 @@ def create_from_result(
                     "fieldCode": code,
                     "fieldName": field_def.get("fieldName") or code,
                     "dataType": field_def.get("dataType") or "STRING",
-                    "extractedValue": raw_value,
+                    "extractedValue": "" if raw_value is None else str(raw_value),
                     "convertedValue": converted,
                     "extractionSource": {
                         "method": "TEXT_AI",
@@ -262,18 +246,55 @@ def create_from_result(
                         "status": validate_value(field_def, converted),
                         "validatedAt": now,
                     },
+                    "correction": None,
                 }
                 # The schema only permits a string unit; omit it when absent.
                 if unit:
                     matched["unit"] = unit
-                reference_range = from_biological_reference_interval(
+                reference_interval = from_biological_reference_interval(
                     getattr(investigation, "biologicalReferenceInterval", None)
                 )
-                if reference_range:
-                    matched["referenceRange"] = reference_range
+                if reference_interval:
+                    matched["referenceInterval"] = reference_interval
                 heuristic_fields.append(matched)
 
-    extracted_fields = llm_fields + heuristic_fields
+    return llm_fields + heuristic_fields
+
+
+def create_from_result(
+    *,
+    organization_id: str | ObjectId,
+    raw_extraction_id: ObjectId,
+    document_master_id: str | ObjectId,
+    result: ExtractionResult,
+    file_url: str,
+    gridfs_id: str | ObjectId | None = None,
+    entity_type: str | None = None,
+    entity_id: str | ObjectId | None = None,
+    created_by: str | ObjectId | None = None,
+    llm_result: LlmExtractionResult | None = None,
+    ai_only: bool = False,
+) -> ObjectId:
+    """Create a document_records document from an AI extraction.
+
+    ``llm_result`` values are preferred: any field code proposed by the LLM
+    replaces the deterministic match for that code. When ``ai_only`` is true,
+    deterministic matching is skipped entirely so the record contains only
+    values explicitly proposed by the AI pass. ``aiValidationResult`` reflects
+    datatype matching only, never clinical or configured ranges.
+    """
+    master = get_active_master(document_master_id)
+    if master is None:
+        raise ValueError("Document master not found or inactive.")
+
+    now = _now()
+    extracted_fields = build_extracted_fields(
+        master=master,
+        result=result,
+        llm_result=llm_result,
+        ai_only=ai_only,
+        now=now,
+    )
 
     document: dict[str, Any] = {
         "_id": ObjectId(),
@@ -289,22 +310,69 @@ def create_from_result(
             "fileSize": int(result.sizeBytes),
             "uploadedAt": now,
         },
-        "extractedFields": extracted_fields,
-        # A processed record is already awaiting human decision, so it starts in
-        # review. There is no separate "start review" step.
-        "review": {"status": "IN_REVIEW", "reviewedBy": None, "reviewedAt": None},
-        "isDeleted": False,
-        "createdBy": _oid(created_by) if created_by else _oid(settings.DEFAULT_USER_ID),
-        "createdAt": now,
-        "updatedBy": _oid(created_by) if created_by else _oid(settings.DEFAULT_USER_ID),
-        "updatedAt": now,
     }
+    if gridfs_id is not None:
+        document["documentFile"]["gridfsId"] = _oid(gridfs_id)
+
+    document.update(
+        {
+            "extractedFields": extracted_fields,
+            # A processed record is already awaiting human decision, so it starts in
+            # review. There is no separate "start review" step.
+            "review": {"status": "IN_REVIEW", "reviewedBy": None, "reviewedAt": None},
+            "isDeleted": False,
+            "createdBy": _oid(created_by) if created_by else _oid(settings.DEFAULT_USER_ID),
+            "createdAt": now,
+            "updatedBy": _oid(created_by) if created_by else _oid(settings.DEFAULT_USER_ID),
+            "updatedAt": now,
+        }
+    )
     if entity_type and entity_id:
         document["entityType"] = entity_type
         document["entityId"] = _oid(entity_id)
 
     get_document_records_collection().insert_one(document)
     return document["_id"]
+
+
+def replace_extracted_fields(
+    record: dict[str, Any],
+    *,
+    result: ExtractionResult,
+    llm_result: LlmExtractionResult | None,
+    updated_by: str | ObjectId,
+    ai_only: bool = True,
+) -> list[dict[str, Any]]:
+    """Rebuild one existing record's fields from a fresh AI pass.
+
+    Review decision, corrections and audit history are untouched; only the
+    extracted field list (and the audit timestamp) are replaced. This is used by
+    `scripts/repair_blood_report_records.py` to upgrade records created before the master
+    contained every investigation.
+    """
+    master = get_master(record.get("documentMasterId"))
+    if master is None:
+        raise ValueError("Document master not found for this record.")
+
+    now = _now()
+    fields = build_extracted_fields(
+        master=master,
+        result=result,
+        llm_result=llm_result,
+        ai_only=ai_only,
+        now=now,
+    )
+    get_document_records_collection().update_one(
+        {"_id": record["_id"]},
+        {
+            "$set": {
+                "extractedFields": fields,
+                "updatedBy": _oid(updated_by),
+                "updatedAt": now,
+            }
+        },
+    )
+    return fields
 
 
 def get_record(record_id: str | ObjectId, organization_id: str | ObjectId) -> dict[str, Any] | None:
@@ -324,12 +392,37 @@ def serialize_record(record: dict[str, Any]) -> dict[str, Any]:
     # Older records were created as PENDING before review started automatically.
     if review.get("status") == "PENDING":
         review["status"] = "IN_REVIEW"
+
+    # The stored extractedFields stay transactional-only. Recognized names come
+    # from the active master definition and are joined here for the review UI so
+    # an admin can see which aliases the AI could have matched.
+    recognized_by_code: dict[str, list[str]] = {}
+    master_id = record.get("documentMasterId")
+    if master_id:
+        try:
+            master = get_master(master_id)
+        except Exception:
+            master = None
+        for definition in (master or {}).get("fields", []):
+            code = definition.get("fieldCode")
+            if not code:
+                continue
+            names = definition.get("recognizedNames") or definition.get("aliases") or []
+            recognized_by_code[str(code)] = [
+                str(name).strip() for name in names if str(name).strip()
+            ]
+
+    extracted_fields = to_jsonable(record.get("extractedFields", []))
+    for field in extracted_fields:
+        field["recognizedNames"] = recognized_by_code.get(field.get("fieldCode"), [])
+
     return {
         "documentRecordId": str(record["_id"]),
         "documentName": record.get("documentName"),
         "documentType": record.get("documentType"),
+        "documentMasterId": str(master_id) if master_id else None,
         "documentFile": to_jsonable(record.get("documentFile")),
-        "extractedFields": to_jsonable(record.get("extractedFields", [])),
+        "extractedFields": extracted_fields,
         "review": to_jsonable(review),
         "rawExtractionId": str(record.get("rawExtractionId")) if record.get("rawExtractionId") else None,
     }

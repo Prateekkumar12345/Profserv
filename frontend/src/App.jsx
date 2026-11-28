@@ -1,6 +1,7 @@
 import { useState } from 'react'
-import DocumentWorkspace from './components/DocumentWorkspace'
-import ExtractionReview from './components/ExtractionReview'
+import DocumentWorkspace from './pages/DocumentWorkspace'
+import ExtractionReview from './pages/ExtractionReview'
+import RawTextExtraction from './pages/RawTextExtraction'
 
 const SECTIONS = [
   {
@@ -25,11 +26,23 @@ const SECTIONS = [
       'Browse your document inventory, manage extraction schemas, and open any record for a full human-in-the-loop review.',
     chips: ['Entity directory', 'Editable field masters', 'Audited changes'],
   },
+  {
+    id: 'raw',
+    label: 'Raw text extraction',
+    hint: 'PyMuPDF text + embedded images',
+    icon: '▤',
+    eyebrow: 'TEXT LAYER DIAGNOSTICS',
+    title: 'Inspect raw text and embedded images',
+    description:
+      'Parse a document in memory without AI, MongoDB writes, or retained uploads. Compare the text layer with embedded image counts page by page.',
+    chips: ['Verbatim page text', 'Image inventory', 'OCR checks'],
+  },
 ]
+
+const REQUEST_CONTEXT = { organizationId: '', userId: '' }
 
 export default function App() {
   const [section, setSection] = useState('review')
-  const [context] = useState({ organizationId: '', userId: '' })
 
   const active = SECTIONS.find((item) => item.id === section) || SECTIONS[0]
 
@@ -105,13 +118,22 @@ export default function App() {
             </div>
           </div>
 
-          {section === 'review' && <ExtractionReview context={context} />}
-          {section === 'workspace' && <DocumentWorkspace context={context} />}
+          {/* Keep every section mounted so uploads, polling, open records and
+              tab state survive navigation between sections. */}
+          <div style={{ display: section === 'review' ? undefined : 'none' }}>
+            <ExtractionReview context={REQUEST_CONTEXT} />
+          </div>
+          <div style={{ display: section === 'workspace' ? undefined : 'none' }}>
+            <DocumentWorkspace context={REQUEST_CONTEXT} />
+          </div>
+          <div style={{ display: section === 'raw' ? undefined : 'none' }}>
+            <RawTextExtraction />
+          </div>
         </main>
 
         <footer className="footer">
-          FastAPI + React console · Uploads are retained so documents can be reprocessed with the AI
-          field extractor.
+          FastAPI + React console · Originals and annotated PDFs are stored in MongoDB GridFS for
+          reprocessing and review.
         </footer>
       </div>
     </div>

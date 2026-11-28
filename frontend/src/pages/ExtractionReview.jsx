@@ -13,9 +13,11 @@ import {
   setRequestContext,
   uploadDocument,
 } from '../api/documentManagement'
-import Spinner from './Spinner'
-import ReviewMetrics from './ReviewMetrics'
-import { copyText, downloadFile, formatReferenceRange } from '../utils/format'
+import Spinner from '../components/Spinner'
+import ReviewMetrics from '../components/ReviewMetrics'
+import RecognizedNames from '../components/RecognizedNames'
+import { copyText, downloadFile } from '../utils/format'
+import { parseInput, stringify } from '../utils/value'
 
 const TERMINAL = new Set(['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED'])
 const ENTITY_GROUPS = [
@@ -27,24 +29,6 @@ const ENTITY_GROUPS = [
   { type: 'ORGANIZATION', label: 'Organizations' },
 ]
 const NEW_ENTITY = '__new__'
-
-function stringify(value) {
-  if (value === null || value === undefined) return ''
-  if (typeof value === 'object') return JSON.stringify(value)
-  return String(value)
-}
-
-function parseInput(raw) {
-  const trimmed = String(raw ?? '').trim()
-  if (/^[{[]/.test(trimmed) && /[}\]]$/.test(trimmed)) {
-    try {
-      return JSON.parse(trimmed)
-    } catch {
-      // Let the backend validate malformed JSON as a plain string.
-    }
-  }
-  return raw
-}
 
 export default function ExtractionReview({ context }) {
   useEffect(() => {
@@ -61,7 +45,6 @@ export default function ExtractionReview({ context }) {
   const [entityLoadError, setEntityLoadError] = useState('')
   const [phase, setPhase] = useState('idle') // idle | uploading | processing | ready | error
   const [progress, setProgress] = useState(0)
-  const [jobId, setJobId] = useState('')
   const [job, setJob] = useState(null)
   const [record, setRecord] = useState(null)
   const [error, setError] = useState(null)
@@ -76,6 +59,7 @@ export default function ExtractionReview({ context }) {
   const [annotationMarks, setAnnotationMarks] = useState(0)
   const pollRef = useRef(null)
   const previewRef = useRef(null)
+  const missingRecordPollsRef = useRef(0)
 
   useEffect(() => {
     listMasters()
@@ -118,7 +102,6 @@ export default function ExtractionReview({ context }) {
     setFile(null)
     setJob(null)
     setRecord(null)
-    setJobId('')
     setError(null)
     setNotice(null)
     setProgress(0)
@@ -128,6 +111,7 @@ export default function ExtractionReview({ context }) {
     setComments({})
     setMarkedFields(0)
     setAnnotationMarks(0)
+    missingRecordPollsRef.current = 0
     setEntityName('')
     setEntityChoice('')
   }
@@ -173,6 +157,7 @@ export default function ExtractionReview({ context }) {
 
   const watchJob = (id) => {
     stopPolling()
+    missingRecordPollsRef.current = 0
     const tick = async () => {
       try {
         const response = await getJobStatus(id)
@@ -180,16 +165,30 @@ export default function ExtractionReview({ context }) {
         setJob(data)
         if (!TERMINAL.has(data?.status)) return
 
-        stopPolling()
-        if (data.documentRecordId) {
-          const name = file?.name || ''
-          const pdf = file?.type === 'application/pdf' || /\.pdf$/i.test(name)
-          setLeftTab(pdf ? 'document' : 'raw')
-          await loadRecord(data.documentRecordId)
-        } else {
-          setPhase('error')
-          setError(data.failureDetails?.errorMessage || 'Processing failed.')
+        // A job can briefly report COMPLETED before the document record is
+        // visible on a slow machine. Keep polling until the record appears;
+        // only a real FAILED status (or a long grace period) is an error.
+        if (!data.documentRecordId) {
+          if (data.status === 'FAILED') {
+            stopPolling()
+            setPhase('error')
+            setError(data.failureDetails?.errorMessage || 'Processing failed.')
+            return
+          }
+          missingRecordPollsRef.current += 1
+          if (missingRecordPollsRef.current > 10) {
+            stopPolling()
+            setPhase('error')
+            setError('Processing finished but no document record was found. Try again.')
+          }
+          return
         }
+
+        stopPolling()
+        const name = file?.name || ''
+        const pdf = file?.type === 'application/pdf' || /\.pdf$/i.test(name)
+        setLeftTab(pdf ? 'document' : 'raw')
+        await loadRecord(data.documentRecordId)
       } catch (err) {
         stopPolling()
         setPhase('error')
@@ -229,7 +228,6 @@ export default function ExtractionReview({ context }) {
       )
       const id = response?.data?.processingJobId
       if (!id) throw new Error('The upload did not return a job ID.')
-      setJobId(id)
       setPhase('processing')
       watchJob(id)
     } catch (err) {
@@ -249,7 +247,6 @@ export default function ExtractionReview({ context }) {
       if (!id) throw new Error('Reprocessing did not return a job ID.')
       setRecord(null)
       setJob(null)
-      setJobId(id)
       setPhase('processing')
       watchJob(id)
     } catch (err) {
@@ -289,8 +286,7 @@ export default function ExtractionReview({ context }) {
   const aiFieldCount = fields.filter(
     (field) => field.extractionSource?.provider === 'AZURE_OPENAI',
   ).length
-  const referenceRangeCount = fields.filter((field) => field.referenceRange).length
-  const ai = fields.length ? { extractedFieldCount: aiFieldCount || fields.length, referenceRangeCount } : null
+  const ai = fields.length ? { extractedFieldCount: aiFieldCount || fields.length } : null
 
   return (
     <div className="review-flow">
@@ -653,9 +649,6 @@ export default function ExtractionReview({ context }) {
                       <strong>AI extracted fields</strong>
                       <span>
                         {ai.extractedFieldCount} values
-                        {ai.referenceRangeCount > 0
-                          ? ` · ${ai.referenceRangeCount} reference ranges`
-                          : ''}
                         {markedFields > 0
                           ? ` · ${markedFields} circled in PDF${
                               annotationMarks > markedFields
@@ -722,18 +715,6 @@ export default function ExtractionReview({ context }) {
                             <span className="micro-label">Extracted value</span>
                             <div className="field-card__value">{stringify(effective) || '—'}</div>
                           </div>
-
-                          {field.referenceRange && (
-                            <div
-                              className="field-card__reference"
-                              title={field.referenceRange.displayText || ''}
-                            >
-                              <span className="micro-label">Normal reference range</span>
-                              <span className="field-card__reference-value">
-                                {formatReferenceRange(field.referenceRange)}
-                              </span>
-                            </div>
-                          )}
 
                           {sourceText && (
                             <div className="field-card__evidence">
@@ -817,6 +798,10 @@ export default function ExtractionReview({ context }) {
                               >
                                 Revalidate
                               </button>
+                              <RecognizedNames
+                                fieldCode={field.fieldCode}
+                                names={field.recognizedNames}
+                              />
                             </div>
                           </div>
                         </article>

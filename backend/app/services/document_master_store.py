@@ -68,7 +68,6 @@ def master_detail(master: dict[str, Any]) -> dict[str, Any]:
                 "dataType": field.get("dataType"),
                 "recognizedNames": field.get("recognizedNames") or field.get("aliases") or [],
                 "unit": field.get("unit"),
-                "validation": field.get("validation") or {},
             }
         )
     return {**_public_id(master), "fields": fields}
@@ -109,12 +108,6 @@ def _normalize_field(definition: dict[str, Any], existing: dict[str, Any] | None
     if data_type not in DATA_TYPES:
         raise ValueError(f"Invalid dataType '{data_type}' for {code}.")
 
-    # Stored validation rules are reference-only metadata. Preserve the existing
-    # object when editing a field; new fields start with the required flag.
-    validation = (existing or {}).get("validation")
-    if not isinstance(validation, dict) or not validation.get("isRequired"):
-        validation = {"isRequired": True}
-
     field: dict[str, Any] = {
         "fieldCode": code,
         "fieldName": name,
@@ -124,7 +117,6 @@ def _normalize_field(definition: dict[str, Any], existing: dict[str, Any] | None
             if definition.get("recognizedNames") is not None
             else (existing or {}).get("recognizedNames")
         ),
-        "validation": validation,
     }
     unit = _normalize_unit(
         definition.get("unit")

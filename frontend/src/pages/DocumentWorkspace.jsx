@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import { setRequestContext } from '../api/documentManagement'
-import Tabs from './Tabs'
-import EntityExplorer from './workspace/EntityExplorer'
-import MasterData from './workspace/MasterData'
-import RecordDetail from './workspace/RecordDetail'
+import Tabs from '../components/Tabs'
+import EntityExplorer from '../components/workspace/EntityExplorer'
+import MasterData from '../components/workspace/MasterData'
+import RecordDetail from '../components/workspace/RecordDetail'
 
 const TABS = [
   { id: 'entities', label: 'Entities & documents' },

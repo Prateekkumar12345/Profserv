@@ -37,7 +37,11 @@ class Settings(BaseSettings):
     DEFAULT_ORGANIZATION_ID: str = "66f100000000000000000001"
     DEFAULT_DOCUMENT_MASTER_ID: str = "66f100000000000000000005"
     DEFAULT_USER_ID: str = "66f100000000000000000002"
-    DOCUMENT_STORAGE_BASE_URL: str = "local://uploads"
+    # Uploaded files and generated annotated PDFs live in GridFS. The legacy
+    # UPLOAD_DIR setting is retained only so older local:// records can still be
+    # read until they are migrated with scripts/migrate_uploads_to_gridfs.py.
+    GRIDFS_BUCKET_NAME: str = "document_files"
+    DOCUMENT_STORAGE_BASE_URL: str = "gridfs"
     UPLOAD_DIR: str = "uploads"
 
     # Optional OCR fallback for scanned PDFs (needs poppler + tesseract installed).

@@ -1,12 +1,11 @@
-"""Draw review markers on a PDF at the text locations of AI-extracted fields.
+"""Draw review markers on a PDF at the result value of extracted fields.
 
 The original PDF is never modified. A copy is produced with a rounded red circle
-around the first occurrence of each AI field's supporting text (or its value),
-so a reviewer can see which values came from the AI pass.
+around the first occurrence of each field's value inside the report's Result
+column, so investigation names and normal reference ranges are not circled.
 """
 
 import logging
-from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -23,19 +22,18 @@ def _is_ai_field(field: dict[str, Any]) -> bool:
 
 
 def _needles(field: dict[str, Any]) -> list[str]:
-    """Prefer the verbatim supporting snippet, then the raw/converted value."""
-    source = field.get("extractionSource") or {}
+    """Use only the effective result value, never the investigation name/range."""
     candidates = [
-        source.get("sourceText"),
-        field.get("extractedValue"),
+        field.get("correctedValue"),
         field.get("convertedValue"),
+        field.get("extractedValue"),
     ]
     needles: list[str] = []
     for candidate in candidates:
         if candidate is None:
             continue
         text = str(candidate).strip()
-        if not text or len(text) > 300 or text in needles:
+        if not text or len(text) > 100 or text in needles:
             continue
         needles.append(text)
     return needles[:3]
@@ -64,59 +62,83 @@ def _draw_circle(page: Any, rect: Any, pymupdf: Any) -> bool:
     return True
 
 
-def annotate_ai_fields(
-    source: Path, target: Path, fields: list[dict[str, Any]]
-) -> tuple[int, int]:
-    """Write ``source`` to ``target`` with AI field locations circled.
+def _result_column(page: Any, pymupdf: Any) -> tuple[float, float]:
+    """Return the x-range of the report's Result column on this page."""
+    result_rects = page.search_for("Result") or []
+    if result_rects:
+        header = min(result_rects, key=lambda rect: rect.y0)
+        left = header.x0 - 50  # values can start slightly left of the header
+    else:
+        left = page.rect.x0
 
-    Returns ``(marked_field_count, total_marks)``.
-    """
-    import pymupdf
+    right = page.rect.x1
+    for label in ("Normal Reference Range", "Biological Reference Interval", "Reference Range"):
+        rects = page.search_for(label) or []
+        if rects:
+            right = min(rect.x0 for rect in rects)
+            break
+    return left, max(right, left + 1)
 
+
+def _mark_fields(document: Any, fields: list[dict[str, Any]], pymupdf: Any) -> tuple[int, int]:
+    """Draw markers on an already-open PyMuPDF document."""
     marked_fields = 0
     total_marks = 0
+    columns: dict[int, tuple[float, float]] = {}
 
-    with pymupdf.open(str(source)) as document:
-        for field in fields or []:
-            if not _is_ai_field(field):
-                continue
-            needles = _needles(field)
-            if not needles:
-                continue
+    for field in fields or []:
+        if not _is_ai_field(field):
+            continue
+        needles = _needles(field)
+        if not needles:
+            continue
 
-            placed = 0
-            seen: set[tuple[int, float, float, float, float]] = set()
-            for page in document:
-                for needle in needles:
-                    try:
-                        rects = page.search_for(needle) or []
-                    except Exception as exc:  # pragma: no cover - malformed search text
-                        logger.warning("PDF search failed for %r: %s", needle[:40], exc)
+        placed = 0
+        seen: set[tuple[int, float, float, float, float]] = set()
+        for page in document:
+            if page.number not in columns:
+                columns[page.number] = _result_column(page, pymupdf)
+            left, right = columns[page.number]
+            for needle in needles:
+                try:
+                    rects = page.search_for(needle) or []
+                except Exception as exc:  # pragma: no cover - malformed search text
+                    logger.warning("PDF search failed for %r: %s", needle[:40], exc)
+                    continue
+                for rect in rects:
+                    key = (
+                        page.number,
+                        round(rect.x0, 1),
+                        round(rect.y0, 1),
+                        round(rect.x1, 1),
+                        round(rect.y1, 1),
+                    )
+                    if key in seen:
                         continue
-                    for rect in rects:
-                        key = (
-                            page.number,
-                            round(rect.x0, 1),
-                            round(rect.y0, 1),
-                            round(rect.x1, 1),
-                            round(rect.y1, 1),
-                        )
-                        if key in seen:
-                            continue
-                        if _draw_circle(page, rect, pymupdf):
-                            seen.add(key)
-                            placed += 1
-                            total_marks += 1
-                            if placed >= MAX_MARKS_PER_FIELD:
-                                break
-                    if placed >= MAX_MARKS_PER_FIELD:
-                        break
+                    if rect.x0 < left or rect.x1 > right:
+                        continue  # name column or normal reference range column
+                    if _draw_circle(page, rect, pymupdf):
+                        seen.add(key)
+                        placed += 1
+                        total_marks += 1
+                        if placed >= MAX_MARKS_PER_FIELD:
+                            break
                 if placed >= MAX_MARKS_PER_FIELD:
                     break
-            if placed:
-                marked_fields += 1
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-        document.save(str(target), garbage=3, deflate=True)
+            if placed >= MAX_MARKS_PER_FIELD:
+                break
+        if placed:
+            marked_fields += 1
 
     return marked_fields, total_marks
+
+
+def annotate_ai_fields_bytes(
+    source_bytes: bytes, fields: list[dict[str, Any]]
+) -> tuple[bytes, int, int]:
+    """Return annotated PDF bytes plus ``(marked_fields, marks)``."""
+    import pymupdf
+
+    with pymupdf.open(stream=source_bytes, filetype="pdf") as document:
+        marked, marks = _mark_fields(document, fields, pymupdf)
+        return document.tobytes(garbage=3, deflate=True), marked, marks

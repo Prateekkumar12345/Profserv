@@ -133,6 +133,22 @@ async def extract_document(
 
 
 @router.post(
+    "/inspect",
+    response_model=ExtractionResult,
+    summary="Inspect raw text and embedded images without saving anything",
+)
+async def inspect_document(
+    file: Annotated[UploadFile, File()],
+    extractor: ExtractorDep,
+):
+    """Parse a document for diagnostics only: no MongoDB record, no retained file."""
+    try:
+        return await extractor.extract_upload(file, include_lab_report=False)
+    except Exception as exc:
+        raise _http_error(exc) from exc
+
+
+@router.post(
     "/batch",
     response_model=BatchExtractionResponse,
     summary="Extract several documents in one request",

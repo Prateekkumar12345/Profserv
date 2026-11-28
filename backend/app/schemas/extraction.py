@@ -14,9 +14,19 @@ class ExtractedTable(BaseModel):
     rows: list[list[str]]
 
 
+class ExtractedImage(BaseModel):
+    xref: int | None = None
+    width: int | None = None
+    height: int | None = None
+    bbox: list[float] | None = None
+
+
 class TextPage(BaseModel):
     page: int
     text: str
+    hasTextLayer: bool = True
+    ocrUsed: bool = False
+    images: list[ExtractedImage] = Field(default_factory=list)
 
 
 class ExtractionResult(BaseModel):
@@ -25,6 +35,7 @@ class ExtractionResult(BaseModel):
     sizeBytes: int
     rawExtractionId: str | None = None
     pageCount: int | None = None
+    imageCount: int = 0
     rawText: str = ""
     pages: list[TextPage] = Field(default_factory=list)
     lines: list[str] = Field(default_factory=list)
