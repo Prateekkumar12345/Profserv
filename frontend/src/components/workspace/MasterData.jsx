@@ -2,12 +2,31 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   getMaster,
   listMasters,
+  listPrompts,
   updateMasterFields,
 } from '../../api/documentManagement'
 import { useAsync } from '../../hooks/useAsync'
 import Spinner from '../Spinner'
 
 const DATA_TYPES = ['STRING', 'NUMBER', 'BOOLEAN', 'DATE', 'DATETIME', 'ARRAY', 'OBJECT']
+
+const HINT_FIELDS = [
+  {
+    key: 'investigationHeadingHints',
+    label: 'Investigation heading hints',
+    placeholder: 'Investigation, Test, Parameter, Analyte',
+  },
+  {
+    key: 'resultHeadingHints',
+    label: 'Result / value heading hints',
+    placeholder: 'Result, Value, Observed Value, Reading',
+  },
+  {
+    key: 'referenceRangeHeadingHints',
+    label: 'Reference range heading hints',
+    placeholder: 'Reference Range, Normal Range, Desirable Level',
+  },
+]
 
 let draftCounter = 0
 const nextKey = () => `field-${Date.now()}-${++draftCounter}`
@@ -17,6 +36,22 @@ function textToNames(value) {
     .split(',')
     .map((item) => item.trim())
     .filter(Boolean)
+}
+
+function toDraftHints(hints = {}) {
+  return Object.fromEntries(
+    HINT_FIELDS.map(({ key }) => [key, textToNames(hints?.[key]).join(', ')]),
+  )
+}
+
+function hintsToPayload(draft = {}) {
+  return Object.fromEntries(
+    HINT_FIELDS.map(({ key }) => [key, textToNames(draft[key])]),
+  )
+}
+
+function hasHints(hints) {
+  return HINT_FIELDS.some(({ key }) => (hints?.[key] || []).length)
 }
 
 function toDraftFields(fields = []) {
@@ -254,6 +289,9 @@ export default function MasterData() {
   const [editMode, setEditMode] = useState(false)
   const [draftName, setDraftName] = useState('')
   const [draftFields, setDraftFields] = useState([])
+  const [draftHints, setDraftHints] = useState(() => toDraftHints())
+  const [draftPromptId, setDraftPromptId] = useState('')
+  const [promptOptions, setPromptOptions] = useState([])
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
   const [saveNotice, setSaveNotice] = useState('')
@@ -273,12 +311,29 @@ export default function MasterData() {
     if (!master) return
     setDraftName(master.documentName || '')
     setDraftFields(toDraftFields(master.fields))
+    setDraftHints(toDraftHints(master.additionalExtractionHints))
+    setDraftPromptId(master.promptId || '')
     setFieldSearch('')
     setExpandedViewKeys(new Set())
     setExpandedDraftKeys(new Set())
     setEditMode(false)
     setSaveError('')
   }, [master])
+
+  useEffect(() => {
+    if (!editMode) return
+    let alive = true
+    listPrompts(true)
+      .then((response) => {
+        if (alive) setPromptOptions(response?.data || [])
+      })
+      .catch(() => {
+        if (alive) setPromptOptions([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [editMode])
 
   const items = masters.data?.data || []
   const normalizedSearch = fieldSearch.trim().toLowerCase()
@@ -319,6 +374,8 @@ export default function MasterData() {
   const startEdit = () => {
     setDraftName(master?.documentName || '')
     setDraftFields(toDraftFields(master?.fields))
+    setDraftHints(toDraftHints(master?.additionalExtractionHints))
+    setDraftPromptId(master?.promptId || '')
     setFieldSearch('')
     setExpandedViewKeys(new Set())
     setExpandedDraftKeys(new Set())
@@ -330,6 +387,8 @@ export default function MasterData() {
   const cancelEdit = () => {
     setDraftName(master?.documentName || '')
     setDraftFields(toDraftFields(master?.fields))
+    setDraftHints(toDraftHints(master?.additionalExtractionHints))
+    setDraftPromptId(master?.promptId || '')
     setFieldSearch('')
     setExpandedViewKeys(new Set())
     setExpandedDraftKeys(new Set())
@@ -346,6 +405,8 @@ export default function MasterData() {
     try {
       await updateMasterFields(selectedId, {
         documentName: draftName.trim() || master.documentName,
+        promptId: draftPromptId || null,
+        additionalExtractionHints: hintsToPayload(draftHints),
         fields: draftFields.map(({ _key, ...field }) => field),
       })
       await detail.run(() => getMaster(selectedId))
@@ -551,7 +612,87 @@ export default function MasterData() {
                     {editMode ? draftFields.length : master.fields?.length || 0}
                   </span>
                 </div>
+                <div className="detail-field">
+                  <span className="detail-field__label">Prompt</span>
+                  <span className="detail-field__value">
+                    {master.promptName ? `${master.promptName} v${master.promptVersion || 1}` : 'Auto-match on extraction'}
+                    {master.promptMatchSource ? ` · ${master.promptMatchSource}` : ''}
+                  </span>
+                </div>
               </div>
+
+              {!editMode && hasHints(master.additionalExtractionHints) && (
+                <div className="section-block nested-panel">
+                  <div className="section-heading">
+                    <div className="section-heading__copy">
+                      <span className="section-label">Extraction heading hints</span>
+                      <span className="section-sublabel">Examples only — AI still uses the full document context.</span>
+                    </div>
+                  </div>
+                  <div className="details-grid compact">
+                    {HINT_FIELDS.map(({ key, label }) => (
+                      <div className="detail-field" key={key}>
+                        <span className="detail-field__label">{label}</span>
+                        <span className="detail-field__value">
+                          <ChipList items={master.additionalExtractionHints?.[key]} empty="Not configured" />
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {editMode && (
+                <label className="field master-name-field">
+                  <span>Prompt override (optional)</span>
+                  <select
+                    className="select"
+                    value={draftPromptId}
+                    onChange={(event) => setDraftPromptId(event.target.value)}
+                  >
+                    <option value="">Auto-match by document type</option>
+                    {promptOptions.map((prompt) => (
+                      <option key={prompt.promptId} value={prompt.promptId}>
+                        {prompt.name} v{prompt.version} ({prompt.tech || prompt.type})
+                      </option>
+                    ))}
+                  </select>
+                  <small className="field__hint">
+                    Leave on auto-match for normal use. Set an override only when this master needs a specific prompt.
+                  </small>
+                </label>
+              )}
+
+              {editMode && (
+                <div className="section-block nested-panel">
+                  <div className="section-heading">
+                    <div className="section-heading__copy">
+                      <span className="section-label">Extraction heading hints (optional)</span>
+                      <span className="section-sublabel">
+                        Comma-separated examples. These guide the AI but do not restrict it.
+                      </span>
+                    </div>
+                  </div>
+                  <div className="field-grid">
+                    {HINT_FIELDS.map(({ key, label, placeholder }) => (
+                      <label className="field field-editor-grid__wide" key={key}>
+                        <span>{label}</span>
+                        <input
+                          className="input"
+                          value={draftHints[key] || ''}
+                          placeholder={placeholder}
+                          onChange={(event) =>
+                            setDraftHints((current) => ({ ...current, [key]: event.target.value }))
+                          }
+                        />
+                        <small className="field__hint">
+                          Examples only. If the report uses different wording, AI still identifies values from context.
+                        </small>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {editMode && (
                 <label className="field master-name-field">
@@ -596,6 +737,12 @@ export default function MasterData() {
                     Field codes must be unique and use uppercase letters, digits and underscores.
                   </div>
 
+                  <div className="action-row">
+                    <button type="button" className="button button--small" onClick={addField}>
+                      Add field
+                    </button>
+                  </div>
+
                   {visibleDraftFields.length ? (
                     <div className="field-editor-list">
                       {visibleDraftFields.map(({ field, index }) => (
@@ -624,12 +771,6 @@ export default function MasterData() {
                       {fieldSearch ? `No fields match “${fieldSearch}”.` : 'Add a field to start editing.'}
                     </p>
                   )}
-
-                  <div className="action-row">
-                    <button type="button" className="button button--small" onClick={addField}>
-                      Add field
-                    </button>
-                  </div>
                 </>
               ) : master.fields?.length ? (
                 <>

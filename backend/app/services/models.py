@@ -65,6 +65,11 @@ class LlmExtractionResult:
     warnings: list[str] = field(default_factory=list)
     truncated: bool = False
     succeeded: bool = True
+    promptId: str | None = None
+    promptVersion: int | None = None
+    promptName: str | None = None
+    promptMatchSource: str | None = None
+    promptCapabilities: list[str] = field(default_factory=list)
 
 
 @dataclass

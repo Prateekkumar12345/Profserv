@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.db.mongo import get_document_records_collection
 from app.schemas.extraction import ExtractionResult
 from app.services.document_master_store import get_active_master, get_master
+from app.services.document_type import document_type_category, infer_document_type, is_lab_document_type
 from app.services.models import LlmExtractionResult
 from app.services.reference_range import (
     extract_reference_interval,
@@ -212,7 +213,7 @@ def build_extracted_fields(
 
     heuristic_fields: list[dict[str, Any]] = []
     lab_report = result.labReport
-    if not ai_only and lab_report is not None:
+    if not ai_only and lab_report is not None and is_lab_document_type(infer_document_type(master)):
         for section in lab_report.reportSections or []:
             for investigation in section.investigations or []:
                 field_def = _match_master_field(master, investigation.investigationName)
@@ -296,12 +297,15 @@ def create_from_result(
         now=now,
     )
 
+    document_type = infer_document_type(master)
     document: dict[str, Any] = {
         "_id": ObjectId(),
         "organizationId": _oid(organization_id),
         "rawExtractionId": _oid(raw_extraction_id),
         "documentMasterId": master["_id"],
-        "documentType": master.get("documentType") or master.get("documentTypeCategory"),
+        "documentType": document_type,
+        "documentTypeCategory": master.get("documentTypeCategory")
+        or document_type_category(document_type),
         "documentName": master.get("documentName", ""),
         "documentFile": {
             "fileName": result.filename,
@@ -313,6 +317,13 @@ def create_from_result(
     }
     if gridfs_id is not None:
         document["documentFile"]["gridfsId"] = _oid(gridfs_id)
+    if llm_result:
+        if llm_result.promptId:
+            document["promptId"] = str(llm_result.promptId)
+        if llm_result.promptVersion is not None:
+            document["promptVersion"] = int(llm_result.promptVersion)
+        if llm_result.promptName:
+            document["promptName"] = llm_result.promptName
 
     document.update(
         {
@@ -416,11 +427,23 @@ def serialize_record(record: dict[str, Any]) -> dict[str, Any]:
     for field in extracted_fields:
         field["recognizedNames"] = recognized_by_code.get(field.get("fieldCode"), [])
 
+    prompt = None
+    if record.get("promptId"):
+        try:
+            from app.services.prompt_master_store import get_prompt, prompt_match_summary
+
+            prompt = prompt_match_summary(get_prompt(record.get("promptId")))
+            if prompt and record.get("promptVersion") is not None:
+                prompt["version"] = int(record["promptVersion"])
+        except Exception:
+            prompt = None
+
     return {
         "documentRecordId": str(record["_id"]),
         "documentName": record.get("documentName"),
         "documentType": record.get("documentType"),
         "documentMasterId": str(master_id) if master_id else None,
+        "prompt": prompt,
         "documentFile": to_jsonable(record.get("documentFile")),
         "extractedFields": extracted_fields,
         "review": to_jsonable(review),

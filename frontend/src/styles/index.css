@@ -305,6 +305,9 @@ code {
 .callout--warning strong { color: #92400e; }
 .callout--success { border-color: #bbf7d0; border-left-color: var(--accent); background: #f0fdf6; }
 .callout--ai { border-color: #cfdbff; border-left-color: var(--primary); background: #f5f8ff; margin-top: 12px; }
+.field-progress__head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+.field-progress__head .panel-kicker { margin-right: auto; }
+.field-progress__done { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .ai-summary { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 12px; padding: 10px 12px; border: 1px solid #d8e3fa; border-radius: 10px; background: linear-gradient(90deg, #f4f7ff, #fbfdff); }
 .ai-summary__icon { width: 26px; height: 26px; flex: 0 0 26px; display: grid; place-items: center; border-radius: 8px; background: #e4ecff; color: var(--primary); font-size: 13px; font-weight: 900; }
 .ai-summary__copy { min-width: 0; }

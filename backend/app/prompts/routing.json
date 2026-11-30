@@ -1,0 +1,11 @@
+{
+  "defaultPromptId": "66f10000000000000000000a",
+  "documentTypePromptIds": {
+    "MEDICAL_BLOOD_REPORT": "66f100000000000000000009",
+    "LAB_REPORT": "66f100000000000000000009",
+    "BLOOD_REPORT": "66f100000000000000000009"
+  },
+  "documentTypeCategoryPromptIds": {
+    "MEDICAL": "66f100000000000000000009"
+  }
+}

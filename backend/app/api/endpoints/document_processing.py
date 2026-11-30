@@ -144,6 +144,7 @@ def get_processing_status(
             else None
         ),
         "failureDetails": to_jsonable(job.get("failureDetails")),
+        "fieldProgress": to_jsonable(job.get("fieldProgress")),
     }
     return {
         "success": True,

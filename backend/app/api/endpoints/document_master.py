@@ -59,6 +59,12 @@ def update_document_master_fields(
             [field.model_dump() for field in payload.fields],
             ctx.user_id,
             document_name=payload.documentName,
+            prompt_id=payload.promptId,
+            additional_extraction_hints=(
+                payload.additionalExtractionHints.model_dump()
+                if payload.additionalExtractionHints is not None
+                else None
+            ),
         )
     except Exception as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc

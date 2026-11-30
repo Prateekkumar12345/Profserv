@@ -3,7 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import (
     APIRouter,
@@ -100,9 +100,16 @@ def _load_source_pdf(
     )
 
 
-def _annotation_cache_key(source_key: str, fields: list[dict]) -> str:
+def _annotation_cache_key(
+    source_key: str, fields: list[dict], *, prompt_version: Any = None
+) -> str:
     payload = json.dumps(
-        {"version": "results-only-v1", "source": source_key, "fields": fields},
+        {
+            "version": "results-only-v2",
+            "source": source_key,
+            "promptVersion": prompt_version,
+            "fields": fields,
+        },
         sort_keys=True,
         default=str,
     )
@@ -141,7 +148,9 @@ def get_annotated_pdf(
     fields = record.get("extractedFields") or []
     try:
         source_bytes, source_key = _load_source_pdf(file_info, filename, file_store)
-        cache_key = _annotation_cache_key(source_key, fields)
+        cache_key = _annotation_cache_key(
+            source_key, fields, prompt_version=record.get("promptVersion")
+        )
         cached_id = file_store.find_one(
             {
                 "metadata.kind": "annotated",

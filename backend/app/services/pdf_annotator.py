@@ -21,13 +21,20 @@ def _is_ai_field(field: dict[str, Any]) -> bool:
     )
 
 
+def _effective_value(field: dict[str, Any]) -> Any:
+    correction = field.get("correction") or {}
+    if correction.get("correctedValue") is not None:
+        return correction.get("correctedValue")
+    if field.get("correctedValue") is not None:
+        return field.get("correctedValue")
+    if field.get("convertedValue") is not None:
+        return field.get("convertedValue")
+    return field.get("extractedValue")
+
+
 def _needles(field: dict[str, Any]) -> list[str]:
     """Use only the effective result value, never the investigation name/range."""
-    candidates = [
-        field.get("correctedValue"),
-        field.get("convertedValue"),
-        field.get("extractedValue"),
-    ]
+    candidates = [_effective_value(field)]
     needles: list[str] = []
     for candidate in candidates:
         if candidate is None:
@@ -62,17 +69,27 @@ def _draw_circle(page: Any, rect: Any, pymupdf: Any) -> bool:
     return True
 
 
-def _result_column(page: Any, pymupdf: Any) -> tuple[float, float]:
-    """Return the x-range of the report's Result column on this page."""
+def _result_column(page: Any, pymupdf: Any) -> tuple[float, float] | None:
+    """Return the x-range of the report's Result column on this page.
+
+    Lab reports print the investigation name, value and reference interval in
+    separate columns. Restricting to the Result column avoids circling the
+    label or the normal range. When no such layout is detected (for example an
+    invoice or generic document), return ``None`` and search the whole page.
+    """
     result_rects = page.search_for("Result") or []
-    if result_rects:
-        header = min(result_rects, key=lambda rect: rect.y0)
-        left = header.x0 - 50  # values can start slightly left of the header
-    else:
-        left = page.rect.x0
+    if not result_rects:
+        return None
+
+    header = min(result_rects, key=lambda rect: rect.y0)
+    left = header.x0 - 50  # values can start slightly left of the header
 
     right = page.rect.x1
-    for label in ("Normal Reference Range", "Biological Reference Interval", "Reference Range"):
+    for label in (
+        "Normal Reference Range",
+        "Biological Reference Interval",
+        "Reference Range",
+    ):
         rects = page.search_for(label) or []
         if rects:
             right = min(rect.x0 for rect in rects)
@@ -98,7 +115,7 @@ def _mark_fields(document: Any, fields: list[dict[str, Any]], pymupdf: Any) -> t
         for page in document:
             if page.number not in columns:
                 columns[page.number] = _result_column(page, pymupdf)
-            left, right = columns[page.number]
+            bounds = columns[page.number]
             for needle in needles:
                 try:
                     rects = page.search_for(needle) or []
@@ -115,8 +132,10 @@ def _mark_fields(document: Any, fields: list[dict[str, Any]], pymupdf: Any) -> t
                     )
                     if key in seen:
                         continue
-                    if rect.x0 < left or rect.x1 > right:
-                        continue  # name column or normal reference range column
+                    if bounds is not None:
+                        left, right = bounds
+                        if rect.x0 < left or rect.x1 > right:
+                            continue  # name column or normal reference range column
                     if _draw_circle(page, rect, pymupdf):
                         seen.add(key)
                         placed += 1

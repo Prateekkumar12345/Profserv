@@ -8,6 +8,7 @@ validation, and points back to the raw extraction through `rawExtractionId`.
 
 import asyncio
 import logging
+import threading
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -26,6 +27,11 @@ from app.services.entity_store import get_entity
 from app.services.lab_report_mapper import map_to_lab_report
 from app.services.llm_field_extractor import LlmFieldExtractor
 from app.services.models import LlmExtractionResult
+from app.services.prompt_master_store import (
+    PromptResolutionError,
+    prompt_provenance,
+    resolve_for_master,
+)
 from app.services.raw_extraction_store import RawExtractionStore
 from app.services.text_analyzer import extract_key_values
 from app.utils.file_utils import (
@@ -39,6 +45,10 @@ from app.utils.file_utils import (
 from app.utils.text_utils import clean_lines
 
 logger = logging.getLogger(__name__)
+
+# The model returns one JSON response; this advances the visible field cursor
+# slowly enough for the status poller to show which master field is in flight.
+FIELD_PROGRESS_STEP_SECONDS = 1.2
 
 
 class AiExtractionError(RuntimeError):
@@ -77,6 +87,72 @@ class DocumentProcessingService:
         self.file_store = file_store or DocumentFileStore()
         self.llm_extractor = llm_extractor or LlmFieldExtractor(settings)
 
+    @staticmethod
+    def _progress_fields(master: dict[str, Any]) -> list[dict[str, str]]:
+        fields: list[dict[str, str]] = []
+        for definition in master.get("fields", []):
+            code = str(definition.get("fieldCode") or "").strip()
+            if not code:
+                continue
+            fields.append(
+                {
+                    "fieldCode": code,
+                    "fieldName": str(definition.get("fieldName") or code),
+                }
+            )
+        return fields
+
+    def _start_field_progress(
+        self, extraction_id: ObjectId, master: dict[str, Any]
+    ) -> tuple[ObjectId, threading.Event, threading.Thread, list[dict[str, str]]] | None:
+        fields = self._progress_fields(master)
+        if not fields:
+            return None
+
+        stop = threading.Event()
+        state = {"index": 0}
+
+        def advance() -> None:
+            while not stop.is_set():
+                index = state["index"] % len(fields)
+                self.store.update_field_progress(
+                    extraction_id,
+                    stage="AI extraction",
+                    current_field=fields[index],
+                    completed_fields=fields[:index],
+                    total_fields=len(fields),
+                )
+                state["index"] = index + 1
+                stop.wait(FIELD_PROGRESS_STEP_SECONDS)
+
+        thread = threading.Thread(
+            target=advance, name=f"field-progress-{extraction_id}", daemon=True
+        )
+        thread.start()
+        return extraction_id, stop, thread, fields
+
+    def _stop_field_progress(
+        self,
+        progress: tuple[ObjectId, threading.Event, threading.Thread, list[dict[str, str]]] | None,
+        *,
+        extracted_codes: set[str] | None = None,
+        failed: bool = False,
+    ) -> None:
+        if not progress:
+            return
+        extraction_id, stop, thread, fields = progress
+        stop.set()
+        if thread is not threading.current_thread():
+            thread.join(timeout=1)
+        found = extracted_codes or set()
+        self.store.update_field_progress(
+            extraction_id,
+            stage="failed" if failed else "complete",
+            current_field=None,
+            completed_fields=[field for field in fields if field["fieldCode"] in found],
+            total_fields=len(fields),
+        )
+
     def _extract_ai_fields(
         self,
         extraction_id: ObjectId,
@@ -87,8 +163,9 @@ class DocumentProcessingService:
     ) -> LlmExtractionResult | None:
         """Ask the LLM for master-aligned values using the verbatim stored text.
 
-        When ``AI_FIELD_EXTRACTION_REQUIRED`` is true (the default), any failure
-        raises so the job fails loudly instead of storing deterministic fields.
+        The prompt is resolved once and recorded on the raw extraction before the
+        model call so failures still keep prompt provenance. While the model call
+        runs, field-level progress is written to the raw extraction for the UI.
         """
         required = self.settings.AI_FIELD_EXTRACTION_REQUIRED
         if master_id is None:
@@ -104,27 +181,52 @@ class DocumentProcessingService:
                 )
             return None
 
+        try:
+            prompt = resolve_for_master(master)
+        except PromptResolutionError as exc:
+            if required:
+                raise AiExtractionError(f"Prompt resolution failed: {exc}") from exc
+            return None
+
+        provenance = prompt_provenance(prompt)
+        self.store.update_prompt(extraction_id, provenance)
+
         if required and not getattr(self.llm_extractor, "enabled", True):
             raise AiExtractionError(
                 "AI field extraction is not configured. Set AZURE_OPENAI_KEY, "
                 "AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_DEPLOYMENT in backend/.env."
             )
 
-        raw = self.store.get(extraction_id)
-        text = (raw or {}).get("rawExtractedContent") or fallback_text
-        result = self.llm_extractor.extract(
-            raw_text=text, master=master, filename=filename
+        progress = (
+            self._start_field_progress(extraction_id, master)
+            if getattr(self.llm_extractor, "enabled", True)
+            else None
         )
+        extracted_codes: set[str] = set()
+        failed = False
+        try:
+            raw = self.store.get(extraction_id)
+            text = (raw or {}).get("rawExtractedContent") or fallback_text
+            result = self.llm_extractor.extract(
+                raw_text=text, master=master, filename=filename, prompt=prompt
+            )
+            extracted_codes = {str(field.fieldCode) for field in result.fields}
+            self.store.update_prompt(extraction_id, prompt_provenance(prompt))
 
-        if required:
-            if not result.succeeded:
-                detail = result.warnings[0] if result.warnings else "unknown error"
-                raise AiExtractionError(f"AI field extraction failed: {detail}")
-            if not result.fields:
-                raise AiExtractionError(
-                    "AI field extraction returned no values for the active document master."
-                )
-        return result
+            if required:
+                if not result.succeeded:
+                    detail = result.warnings[0] if result.warnings else "unknown error"
+                    raise AiExtractionError(f"AI field extraction failed: {detail}")
+                if not result.fields:
+                    raise AiExtractionError(
+                        "AI field extraction returned no values for the active document master."
+                    )
+            return result
+        except Exception:
+            failed = True
+            raise
+        finally:
+            self._stop_field_progress(progress, extracted_codes=extracted_codes, failed=failed)
 
     async def start_upload(
         self,

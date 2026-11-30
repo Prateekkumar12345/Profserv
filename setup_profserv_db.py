@@ -17,7 +17,9 @@ Usage:
 """
 
 import re
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from bson import ObjectId
@@ -38,6 +40,7 @@ MASTER_ID = ObjectId("66f100000000000000000005")
 RECORD_ID = ObjectId("66f100000000000000000006")
 RAW_EXTRACTION_ID = ObjectId("66f100000000000000000007")
 FAILED_EXTRACTION_ID = ObjectId("66f100000000000000000008")
+PROMPT_BLOOD_ID = "66f100000000000000000009"
 
 # Raw text produced by the actual PDF upload, stored verbatim.
 REPORT_RAW_TEXT = "\n".join(
@@ -148,6 +151,7 @@ MASTER_VALIDATOR: dict[str, Any] = {
             "documentType": {"bsonType": "string", "pattern": "^[A-Z0-9]+(_[A-Z0-9]+)*$"},
             # Alias used in the PDF's complete example / design rules.
             "documentTypeCategory": {"bsonType": "string", "pattern": "^[A-Z0-9]+(_[A-Z0-9]+)*$"},
+            "promptId": {"bsonType": "string"},
             "documentName": {"bsonType": "string"},
             "fields": {
                 "bsonType": "array",
@@ -173,6 +177,25 @@ MASTER_VALIDATOR: dict[str, Any] = {
                                 },
                             },
                         },
+                    },
+                },
+            },
+            # Non-binding heading examples stored on the master and injected into
+            # the AI request as hints only.
+            "additionalExtractionHints": {
+                "bsonType": "object",
+                "properties": {
+                    "investigationHeadingHints": {
+                        "bsonType": "array",
+                        "items": {"bsonType": "string"},
+                    },
+                    "resultHeadingHints": {
+                        "bsonType": "array",
+                        "items": {"bsonType": "string"},
+                    },
+                    "referenceRangeHeadingHints": {
+                        "bsonType": "array",
+                        "items": {"bsonType": "string"},
                     },
                 },
             },
@@ -297,6 +320,31 @@ RAW_EXTRACTION_VALIDATOR: dict[str, Any] = {
                 },
             },
             "rawExtractedContent": {"bsonType": "string"},
+            "fieldProgress": {
+                "bsonType": ["object", "null"],
+                "properties": {
+                    "stage": {"bsonType": "string"},
+                    "currentField": {
+                        "bsonType": ["object", "null"],
+                        "properties": {
+                            "fieldCode": {"bsonType": "string"},
+                            "fieldName": {"bsonType": "string"},
+                        },
+                    },
+                    "completedFields": {
+                        "bsonType": "array",
+                        "items": {
+                            "bsonType": "object",
+                            "properties": {
+                                "fieldCode": {"bsonType": "string"},
+                                "fieldName": {"bsonType": "string"},
+                            },
+                        },
+                    },
+                    "totalFields": {"bsonType": "int", "minimum": 0},
+                    "updatedAt": {"bsonType": "date"},
+                },
+            },
             "failureDetails": {
                 "bsonType": ["object", "null"],
                 "properties": {
@@ -531,9 +579,6 @@ def normalize_reference_intervals(db: Database) -> None:
     Existing records are upgraded in place so the collection validator can drop
     the old numeric/array shapes without losing descriptive interval text.
     """
-    import sys
-    from pathlib import Path
-
     backend_root = Path(__file__).resolve().parent / "backend"
     if str(backend_root) not in sys.path:
         sys.path.insert(0, str(backend_root))
@@ -601,6 +646,23 @@ def normalize_master_indexes(db: Database) -> None:
         if info.get("key") == [("documentTypeCategory", ASCENDING)] and info.get("unique"):
             masters.drop_index(name)
             break
+
+
+def normalize_prompt_ids(db: Database) -> None:
+    """Store prompt IDs as strings because prompts now live in local JSON files."""
+    for name in ("document_master_data", RAW_EXTRACTION_COLLECTION, "document_records"):
+        collection = db[name]
+        for document in list(collection.find({"promptId": {"$type": "objectId"}}, {"promptId": 1})):
+            collection.update_one(
+                {"_id": document["_id"]},
+                {"$set": {"promptId": str(document["promptId"])}},
+            )
+
+
+def drop_prompt_master_collection(db: Database) -> None:
+    """Remove the retired MongoDB prompt collection; prompts are local JSON files."""
+    if "prompt_master_data" in db.list_collection_names():
+        db.drop_collection("prompt_master_data")
 
 
 def normalize_validation_statuses(db: Database) -> None:
@@ -752,26 +814,50 @@ BLOOD_REPORT_MASTER_FIELDS: list[dict[str, Any]] = [
 
 def build_blood_report_master(existing: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build the Blood Report master, preserving its audit identity when present."""
+    from app.services.document_hints import (
+        DEFAULT_DOCUMENT_EXTRACTION_HINTS,
+        normalize_extraction_hints,
+    )
+    from app.services.document_master_store import ordered_master_document
+
     existing = existing or {}
-    return {
+    existing_hints = normalize_extraction_hints(existing.get("additionalExtractionHints"))
+    return ordered_master_document({
         "_id": MASTER_ID,
         "documentType": "MEDICAL_BLOOD_REPORT",
         "documentTypeCategory": "MEDICAL",
+        "promptId": PROMPT_BLOOD_ID,
         "documentName": existing.get("documentName") or "Blood Report",
         "fields": BLOOD_REPORT_MASTER_FIELDS,
+        "additionalExtractionHints": (
+            existing_hints
+            if existing_hints is not None
+            else DEFAULT_DOCUMENT_EXTRACTION_HINTS
+        ),
         "isActive": True,
         "isDeleted": False,
         "createdBy": existing.get("createdBy") or USER_ID,
         "createdAt": existing.get("createdAt") or utc("2026-11-20T10:00:00.000Z"),
         "updatedBy": existing.get("updatedBy") or USER_ID,
         "updatedAt": datetime.now(timezone.utc),
-    }
+    })
 
 
 def sync_blood_report_master(db: Database) -> None:
     """Idempotently sync the active master with every investigation in the sample report."""
     existing = db["document_master_data"].find_one({"_id": MASTER_ID})
     upsert(db, "document_master_data", build_blood_report_master(existing))
+
+
+def normalize_master_field_order(db: Database) -> None:
+    """Keep promptId below the document type and audit fields at the bottom."""
+    from app.services.document_master_store import ordered_master_document
+
+    masters = db["document_master_data"]
+    for master in list(masters.find({})):
+        ordered = ordered_master_document(master)
+        if list(master.keys()) != list(ordered.keys()):
+            masters.replace_one({"_id": master["_id"]}, ordered)
 
 
 def extracted_field(
@@ -853,6 +939,7 @@ def seed(db: Database) -> None:
 
     # Master data definition: every investigation in the sample Blood Report.
     sync_blood_report_master(db)
+    normalize_master_field_order(db)
 
     # Transactional record: one uploaded Blood Report with a corrected WBC value.
     upsert(db, "document_records", {
@@ -981,6 +1068,8 @@ def main() -> None:
     normalize_reference_intervals(db)
     normalize_master_document_types(db)
     normalize_master_indexes(db)
+    normalize_prompt_ids(db)
+    drop_prompt_master_collection(db)
 
     ensure_collection(db, "document_master_data", MASTER_VALIDATOR, [
         IndexModel([("documentType", ASCENDING)], unique=True, sparse=True),

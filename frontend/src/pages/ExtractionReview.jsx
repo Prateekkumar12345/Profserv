@@ -287,6 +287,11 @@ export default function ExtractionReview({ context }) {
     (field) => field.extractionSource?.provider === 'AZURE_OPENAI',
   ).length
   const ai = fields.length ? { extractedFieldCount: aiFieldCount || fields.length } : null
+  const fieldProgress = job?.fieldProgress
+  const completedFields = fieldProgress?.completedFields || []
+  const fieldProgressPercent = fieldProgress?.totalFields
+    ? Math.min(100, Math.round((completedFields.length / fieldProgress.totalFields) * 100))
+    : 0
 
   return (
     <div className="review-flow">
@@ -456,12 +461,43 @@ export default function ExtractionReview({ context }) {
           )}
 
           {phase === 'processing' && (
-            <p className="muted">
-              Processing status:{' '}
-              <span className={`status-chip status-chip--${String(job?.status || 'uploaded').toLowerCase()}`}>
-                {job?.status || 'UPLOADED'}
-              </span>
-            </p>
+            <div className="processing-status">
+              <p className="muted">
+                Processing status:{' '}
+                <span className={`status-chip status-chip--${String(job?.status || 'uploaded').toLowerCase()}`}>
+                  {job?.status || 'UPLOADED'}
+                </span>
+              </p>
+              {fieldProgress?.currentField && (
+                <div className="callout callout--ai">
+                  <div className="field-progress__head">
+                    <span className="panel-kicker">AI EXTRACTING FIELD</span>
+                    <strong>{fieldProgress.currentField.fieldName}</strong>
+                    <code>{fieldProgress.currentField.fieldCode}</code>
+                  </div>
+                  <div className="progress">
+                    <div className="progress__bar" style={{ width: `${fieldProgressPercent}%` }} />
+                    <span className="progress__label">
+                      {completedFields.length} of {fieldProgress.totalFields} fields reported so far
+                    </span>
+                  </div>
+                  {completedFields.length > 0 && (
+                    <div className="field-progress__done">
+                      {completedFields.slice(-6).map((field) => (
+                        <span className="badge badge--soft" key={field.fieldCode}>
+                          {field.fieldCode}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              {fieldProgress && !fieldProgress.currentField && (
+                <div className="callout callout--ai">
+                  <strong>Finalizing extracted fields…</strong>
+                </div>
+              )}
+            </div>
           )}
 
           {error && (

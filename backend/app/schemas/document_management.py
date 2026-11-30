@@ -62,15 +62,60 @@ class EntityDocumentsData(BaseModel):
     documents: list[DocumentSummaryItem]
 
 
+class PromptSettingsModel(BaseModel):
+    """Shared prompt model: settingsJson contains only declared variables."""
+
+    variables: list[str] = Field(default_factory=list)
+
+
+class PromptMasterSummary(BaseModel):
+    promptId: str
+    type: str = "EXTRACTION"
+    tech: str = "field_extraction"
+    name: str
+    version: int
+    matchSource: str | None = None
+
+
+class PromptMasterDetail(PromptMasterSummary):
+    aiRole: str | None = None
+    systemRole: str = ""
+    objective: str = ""
+    taskInstructions: str = ""
+    taskInput: str | None = None
+    taskOutputFormat: str | None = None
+    taskExample: str | None = None
+    llm: dict[str, Any] | None = None
+    settingsJson: PromptSettingsModel
+    isDelete: bool = False
+    createdBy: str | None = None
+    createdAt: datetime | None = None
+    updatedBy: str | None = None
+    updatedAt: datetime | None = None
+
+
 class DocumentMasterSummary(BaseModel):
     documentMasterId: str
     documentType: str
     documentName: str
+    documentTypeCategory: str | None = None
+    promptId: str | None = None
+    promptName: str | None = None
+    promptVersion: int | None = None
+    promptMatchSource: str | None = None
 
 
 class UnitModel(BaseModel):
     standardUnit: str
     acceptedUnits: list[str] = Field(default_factory=list)
+
+
+class AdditionalExtractionHintsModel(BaseModel):
+    """Non-binding heading examples stored on a document master."""
+
+    investigationHeadingHints: list[str] = Field(default_factory=list)
+    resultHeadingHints: list[str] = Field(default_factory=list)
+    referenceRangeHeadingHints: list[str] = Field(default_factory=list)
 
 
 class MasterFieldModel(BaseModel):
@@ -85,12 +130,18 @@ class MasterFieldModel(BaseModel):
 
 class DocumentMasterDetail(DocumentMasterSummary):
     fields: list[MasterFieldModel] = Field(default_factory=list)
+    prompt: PromptMasterSummary | None = None
+    additionalExtractionHints: AdditionalExtractionHintsModel = Field(
+        default_factory=AdditionalExtractionHintsModel
+    )
 
 
 class MasterFieldsUpdate(BaseModel):
     """Replacement field set (and optional display name) for an active master."""
 
     documentName: str | None = None
+    promptId: str | None = None
+    additionalExtractionHints: AdditionalExtractionHintsModel | None = None
     fields: list[MasterFieldModel]
 
 
@@ -99,12 +150,25 @@ class UploadData(BaseModel):
     status: str
 
 
+class FieldProgressItem(BaseModel):
+    fieldCode: str
+    fieldName: str
+
+
+class FieldProgressData(BaseModel):
+    stage: str
+    currentField: FieldProgressItem | None = None
+    completedFields: list[FieldProgressItem] = Field(default_factory=list)
+    totalFields: int = 0
+
+
 class JobStatusData(BaseModel):
     processingJobId: str
     status: str
     documentRecordId: str | None = None
     previousDocumentRecordId: str | None = None
     failureDetails: dict[str, Any] | None = None
+    fieldProgress: FieldProgressData | None = None
 
 
 class CorrectFieldRequest(BaseModel):

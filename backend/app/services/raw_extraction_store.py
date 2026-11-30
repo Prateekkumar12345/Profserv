@@ -206,6 +206,50 @@ class RawExtractionStore:
             },
         )
 
+    def update_prompt(
+        self, extraction_id: ObjectId | None, prompt: dict[str, Any] | None
+    ) -> None:
+        """Persist prompt provenance on the raw extraction record."""
+        if extraction_id is None or not prompt:
+            return
+        update: dict[str, Any] = {
+            "promptId": str(prompt["promptId"]) if prompt.get("promptId") else prompt.get("promptId"),
+            "promptVersion": int(prompt.get("promptVersion") or 0),
+            "promptName": prompt.get("promptName") or prompt.get("name"),
+            "promptMatchSource": prompt.get("promptMatchSource"),
+            "promptCapabilities": prompt.get("promptCapabilities") or [],
+            "updatedAt": _now(),
+        }
+        self.collection.update_one({"_id": _oid(extraction_id)}, {"$set": update})
+
+    def update_field_progress(
+        self,
+        extraction_id: ObjectId | None,
+        *,
+        stage: str,
+        current_field: dict[str, Any] | None,
+        completed_fields: list[dict[str, Any]],
+        total_fields: int,
+    ) -> None:
+        """Persist live field-level extraction progress for status polling."""
+        if extraction_id is None:
+            return
+        self.collection.update_one(
+            {"_id": _oid(extraction_id)},
+            {
+                "$set": {
+                    "fieldProgress": {
+                        "stage": stage,
+                        "currentField": current_field,
+                        "completedFields": completed_fields,
+                        "totalFields": int(total_fields),
+                        "updatedAt": _now(),
+                    },
+                    "updatedAt": _now(),
+                }
+            },
+        )
+
     def get(
         self,
         extraction_id: str | ObjectId,

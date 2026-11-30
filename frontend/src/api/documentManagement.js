@@ -24,6 +24,7 @@ async function request(config) {
 
 const ENTITY_PATH = '/api/document-management'
 const MASTER_PATH = '/api/document-master-data'
+const PROMPT_PATH = '/api/prompt-master'
 const PROCESSING_PATH = '/api/document-processing'
 const RECORD_PATH = '/api/document-records'
 
@@ -66,6 +67,11 @@ export function updateMasterFields(documentMasterId, payload) {
     url: `${MASTER_PATH}/${encodeURIComponent(documentMasterId)}/fields`,
     data: payload,
   })
+}
+
+// --- Prompt master ---------------------------------------------------------
+export function listPrompts(latestOnly = true) {
+  return request({ method: 'get', url: PROMPT_PATH, params: { latestOnly } })
 }
 
 // --- Upload & processing ---------------------------------------------------
